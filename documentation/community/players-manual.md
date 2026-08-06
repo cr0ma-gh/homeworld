@@ -15,8 +15,10 @@ You will need a copy of the original game, and might have to compile the source 
 ## Android (touch controls)
 
 The Android build maps Homeworld's mouse-and-keyboard controls onto a touch
-screen. The same reference is available in-game: open the command panel with
-**⋯** and tap **Help**.
+screen, laid out for a phone held in landscape: a cluster of round buttons
+under each thumb in the bottom corners, nothing crossing the middle of the
+screen, and everything rarer behind a drawer. The same reference is available
+in-game: open the drawer with **⋯** and tap **Help**.
 
 ### Gestures
 
@@ -31,32 +33,41 @@ screen. The same reference is available in-game: open the command panel with
 In menus and dialogs a single finger acts as a direct pointer instead: the
 cursor jumps to where you touch, so menu items are tapped directly.
 
-### Quick bar
+### Thumb clusters
 
-Always on screen during a mission, hidden while a menu is up. **‹** / **›**
-collapses and restores it, and the choice is remembered between sessions.
+On screen during a mission, hidden while a menu is up. **▾** / **▴** in the
+left corner collapses and restores both clusters, and the choice is remembered
+between sessions. The buttons nearest each corner are the ones you press most.
+
+**Right thumb — act:**
 
 | Button | Action |
 | --- | --- |
-| `LMB` / `RMB` | Click at the cursor |
-| `⇧` | Latches Shift on (add to selection); tap again to release |
-| `Esc` | Game menu |
-| `Sensors` | Sensors manager |
+| `Tap` | Click at the cursor |
 | `Move` | Movement disk for the selection |
-| `Atk` | Latches force-attack: `LMB` and drags attack instead of selecting |
-| `Focus` / `Build` | Focus on the selection / build manager |
-| `⋯` | Opens the command panel |
+| `Atk` | Latches force-attack: `Tap` and drags attack instead of selecting |
+| `⋯` | Opens the drawer |
 
-### Command panel
+**Left thumb — look:**
 
-Everything else Homeworld binds to a key. The panel folds away by itself after
-a one-shot order and stays open for the commands you repeat (formation,
-tactics, prev/next, groups).
+| Button | Action |
+| --- | --- |
+| `Sens` | Sensors manager |
+| `Bld` | Build manager |
+| `Focus` | Focus the camera on the selection |
+| `⇧` | Latches Shift on (add to selection); tap again to release |
+
+### Drawer
+
+Everything else Homeworld binds to a key, in a card that rises from **⋯**. It
+shuts by itself after a one-shot order and stays open for the commands you
+repeat (formation, tactics, prev/next, groups). Tap anywhere outside it to
+close it.
 
 | Row | Commands |
 | --- | --- |
 | Orders | Dock, Harvest, Special, Cancel (undo the last order), Kamikaze, Scuttle |
-| Fleet | Research, Launch, Formation, Tactic ‹ / ›, tactical Overlay |
+| Fleet | Research, Launch, Formation, Tactic ‹ / ›, tactical Overlay, RMB, Menu |
 | Select | Mothership, All visible, Prev, Next, Deselect |
 | Groups | 1–5: tap recalls a group, hold assigns the current selection to it |
 

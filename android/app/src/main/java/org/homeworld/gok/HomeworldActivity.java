@@ -22,6 +22,7 @@ import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -29,10 +30,11 @@ import org.libsdl.app.SDLActivity;
 
 /**
  * Homeworld Android front-end. Subclasses SDLActivity to load our native
- * libraries and to lay an on-screen control surface over the game: a compact
- * always-on quick bar (pointer buttons + the orders you issue constantly) and
- * a slide-out command panel holding the rest of Homeworld's fleet commands,
- * so the whole keyboard command set is reachable on a touch device.
+ * libraries and to lay an on-screen control surface over the game, built for a
+ * phone held in landscape: a round-target cluster under each thumb in the
+ * bottom corners -- left decides what you look at, right decides what the fleet
+ * does -- with everything rarer behind a drawer, so the whole keyboard command
+ * set is reachable without a button ever crossing the middle of the screen.
  *
  * Everything the overlay does is expressed as SDL events pushed into the
  * engine (see the JNI entry points in src/SDL/main.c), so the engine treats a
@@ -99,13 +101,18 @@ public class HomeworldActivity extends SDLActivity {
     private boolean shiftLatched = false;
     private Button  shiftBtn     = null;
 
-    private LinearLayout overlayContainer  = null;  /* whole [chevron][stack]; hidden in menus */
-    private LinearLayout overlayStack      = null;  /* command panel + quick bar               */
-    private LinearLayout commandPanel      = null;  /* slide-out extra commands                */
+    /* Phone layout: the controls live in the two bottom corners, where thumbs
+       already rest in landscape, and the middle of the glass is left clear for
+       the camera and the battle. Left corner = what you look at, right corner =
+       what you do, drawer = everything else. */
+    private LinearLayout leftCluster       = null;  /* view / selection, left thumb  */
+    private LinearLayout rightCluster      = null;  /* act, right thumb              */
+    private LinearLayout drawer            = null;  /* the rest of the commands      */
+    private View         drawerScrim       = null;  /* tap-outside-to-close          */
     private Button       overlayToggleBtn  = null;
-    private Button       panelToggleBtn    = null;
+    private Button       drawerToggleBtn   = null;
     private boolean      barVisible        = true;
-    private boolean      panelVisible      = false;
+    private boolean      drawerOpen        = false;
     private Handler      overlayPoll       = null;  /* polls nativeIsInMenu() to show/hide */
     private RelativeLayout orderWheel      = null;  /* press-and-hold order ring, null when down */
 
@@ -196,18 +203,27 @@ public class HomeworldActivity extends SDLActivity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    /** Width the display cutout eats on the left edge, so the overlay never
-     *  ends up underneath a hole-punch camera in landscape. */
-    private int cutoutInsetLeft() {
+    /** Insets the display cutout eats, so no control ends up under a hole-punch
+     *  camera -- which in landscape sits on whichever edge the phone was
+     *  rotated towards, i.e. exactly where a thumb cluster wants to be. */
+    private int cutoutInset(boolean right) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0;
         try {
             android.view.WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
             if (insets == null) return 0;
             android.view.DisplayCutout cut = insets.getDisplayCutout();
-            return cut == null ? 0 : cut.getSafeInsetLeft();
+            if (cut == null) return 0;
+            return right ? cut.getSafeInsetRight() : cut.getSafeInsetLeft();
         } catch (Throwable t) {
             return 0;
         }
+    }
+
+    /** A phone, as opposed to a tablet. Drives how much the drawer shows at
+     *  once -- the thumb clusters themselves are sized for a phone either way,
+     *  because a bigger screen doesn't grow anybody's thumbs. */
+    private boolean isPhone() {
+        return getResources().getConfiguration().smallestScreenWidthDp < 600;
     }
 
     /* ------------------------------------------------------- overlay layout */
@@ -216,69 +232,74 @@ public class HomeworldActivity extends SDLActivity {
         SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         barVisible = prefs.getBoolean(PREF_BAR_OPEN, true);
 
-        /* The slide-out panel sits ABOVE the quick bar (the bar is pinned to
-           the bottom edge), so opening it grows the overlay upwards and the
-           bar buttons never move under the player's thumb. */
-        commandPanel = buildCommandPanel();
-        commandPanel.setVisibility(View.GONE);
+        /* Landscape on a phone: both thumbs are parked in the bottom corners and
+           the middle of the glass is the battle. So the controls go to the
+           corners, split by what they are for -- left thumb decides what you are
+           looking at, right thumb decides what the fleet does -- and everything
+           rarer hides in a drawer behind one button. Round targets, because a
+           thumb is round and lands by feel, not by aim. */
 
-        LinearLayout row1 = newRow();
-        addLmbButton(row1);
-        addKeyButton(row1, "RMB", SDL_BUTTON_RIGHT, COL_INPUT, true);
-        addShiftButton(row1);
-        addKeyButton(row1, "Esc", SC_ESCAPE, COL_INPUT, false);
-        addKeyButton(row1, "Sensors", SC_SPACE, COL_MANAGE, false);
+        /* Left: view and selection. */
+        leftCluster = newRow();
+        overlayToggleBtn = newRoundButton(barVisible ? "▾" : "▴", COL_INPUT, dp(40), 15);
+        overlayToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setBarVisible(!barVisible); tick(v); }
+        });
+        addToCluster(leftCluster, overlayToggleBtn);
+        addRoundKey(leftCluster, "Sens", SC_SPACE, COL_MANAGE, dp(50));
+        addRoundKey(leftCluster, "Bld",  SC_B,     COL_MANAGE, dp(50));
+        addRoundKey(leftCluster, "Focus", SC_F,    COL_MANAGE, dp(50));
+        addShiftButton(leftCluster);
 
-        LinearLayout row2 = newRow();
-        addActionButton(row2, "Move", COL_ORDER, new Runnable() {
+        /* Right: act. Ordered so the most-used sits nearest the corner, where
+           the thumb already is. */
+        rightCluster = newRow();
+        drawerToggleBtn = newRoundButton("⋯", COL_INPUT, dp(46), 17);
+        drawerToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setDrawerOpen(!drawerOpen); tick(v); }
+        });
+        addToCluster(rightCluster, drawerToggleBtn);
+        addAtkButton(rightCluster);
+        addRoundAction(rightCluster, "Move", COL_ORDER, dp(56), new Runnable() {
             @Override public void run() { nativeMoveShips(); }
         });
-        addAtkButton(row2);
-        addKeyButton(row2, "Focus", SC_F, COL_MANAGE, false);
-        addKeyButton(row2, "Build", SC_B, COL_MANAGE, false);
-        addPanelToggleButton(row2);
+        addLmbButton(rightCluster);
 
-        overlayStack = new LinearLayout(this);
-        overlayStack.setOrientation(LinearLayout.VERTICAL);
-        overlayStack.addView(commandPanel, rowParams(0));
-        overlayStack.addView(row1, rowParams(dp(6)));
-        overlayStack.addView(row2, rowParams(dp(6)));
-        overlayStack.setVisibility(barVisible ? View.VISIBLE : View.GONE);
-
-        /* Wrap [toggle][stack] in a horizontal container so the chevron stays
-           in the same screen position whether the stack is shown or hidden. */
-        overlayContainer = new LinearLayout(this);
-        overlayContainer.setOrientation(LinearLayout.HORIZONTAL);
-        overlayContainer.setGravity(Gravity.BOTTOM);
-
-        overlayToggleBtn = newButton(barVisible ? "‹" : "›", COL_INPUT, 20, dp(12), dp(7));
-        overlayToggleBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                barVisible = !barVisible;
-                overlayStack.setVisibility(barVisible ? View.VISIBLE : View.GONE);
-                overlayToggleBtn.setText(barVisible ? "‹" : "›");
-                tick(v);
-                getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().putBoolean(PREF_BAR_OPEN, barVisible).apply();
-            }
-        });
-
-        LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
+        int bottom = dp(14);
+        RelativeLayout.LayoutParams leftLp = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        toggleLp.rightMargin = dp(8);
-        toggleLp.gravity     = Gravity.BOTTOM;
-        overlayContainer.addView(overlayToggleBtn, toggleLp);
-        overlayContainer.addView(overlayStack, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        leftLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        leftLp.addRule(RelativeLayout.ALIGN_PARENT_START);
+        leftLp.leftMargin   = dp(14) + cutoutInset(false);
+        leftLp.bottomMargin = bottom;
+        mLayout.addView(leftCluster, leftLp);
 
-        /* SDLActivity.mLayout is a RelativeLayout, so use its own LayoutParams + rules. */
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+        RelativeLayout.LayoutParams rightLp = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-        lp.addRule(RelativeLayout.ALIGN_PARENT_START);
-        lp.leftMargin   = dp(88) + cutoutInsetLeft();
-        lp.bottomMargin = dp(12);
-        mLayout.addView(overlayContainer, lp);
+        rightLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        rightLp.addRule(RelativeLayout.ALIGN_PARENT_END);
+        rightLp.rightMargin  = dp(14) + cutoutInset(true);
+        rightLp.bottomMargin = bottom;
+        mLayout.addView(rightCluster, rightLp);
+
+        setBarVisible(barVisible);
+    }
+
+    private void setBarVisible(boolean on) {
+        barVisible = on;
+        int vis = on ? View.VISIBLE : View.GONE;
+        /* The toggle itself stays put, so there is always something to tap to
+           bring the controls back. */
+        for (int i = 1; i < leftCluster.getChildCount(); i++) {
+            leftCluster.getChildAt(i).setVisibility(vis);
+        }
+        for (int i = 1; i < rightCluster.getChildCount(); i++) {
+            rightCluster.getChildAt(i).setVisibility(vis);
+        }
+        if (overlayToggleBtn != null) overlayToggleBtn.setText(on ? "▾" : "▴");
+        if (!on) setDrawerOpen(false);
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_BAR_OPEN, on).apply();
     }
 
     private LinearLayout newRow() {
@@ -288,56 +309,69 @@ public class HomeworldActivity extends SDLActivity {
         return row;
     }
 
-    private LinearLayout.LayoutParams rowParams(int topMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+    /* ---------------------------------------------------------------- drawer */
+
+    /** Everything that hasn't earned a permanent thumb slot, in a card that
+     *  rises from the "⋯" button. It is modal on purpose: a scrim behind it
+     *  swallows stray taps and closes on one, the way a mobile sheet does, so
+     *  the drawer can't be left half-open over a battle. */
+    private void setDrawerOpen(boolean open) {
+        if (open == drawerOpen && (drawer != null) == open) return;
+        drawerOpen = open;
+
+        if (!open) {
+            if (drawer != null)      { mLayout.removeView(drawer);      drawer = null; }
+            if (drawerScrim != null) { mLayout.removeView(drawerScrim); drawerScrim = null; }
+            if (drawerToggleBtn != null) {
+                drawerToggleBtn.setBackground(round(COL_INPUT, false));
+                drawerToggleBtn.setAlpha(0.85f);
+            }
+            return;
+        }
+
+        drawerScrim = new View(this);
+        drawerScrim.setBackgroundColor(Color.argb(80, 0, 0, 0));
+        drawerScrim.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) setDrawerOpen(false);
+                return true;
+            }
+        });
+        mLayout.addView(drawerScrim, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        drawer = buildDrawer();
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = topMargin;
-        return lp;
+        lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        lp.addRule(RelativeLayout.ALIGN_PARENT_END);
+        lp.rightMargin  = dp(14) + cutoutInset(true);
+        lp.bottomMargin = dp(76);            /* clears the right cluster below it */
+        mLayout.addView(drawer, lp);
+
+        if (drawerToggleBtn != null) {
+            drawerToggleBtn.setBackground(round(COL_INPUT, true));
+            drawerToggleBtn.setAlpha(1.0f);
+        }
     }
 
-    /** The slide-out panel: everything that isn't frequent enough to earn a
-     *  permanent slot on the quick bar, grouped into labelled rows. Each row
-     *  scrolls horizontally so a narrow screen clips nothing. */
-    private LinearLayout buildCommandPanel() {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(dp(10));
-        bg.setColor(Color.argb(170, 0, 0, 0));
-        bg.setStroke(dp(1), Color.argb(120, 200, 200, 200));
-        panel.setBackground(bg);
-        panel.setPadding(dp(8), dp(6), dp(8), dp(6));
+    private LinearLayout buildDrawer() {
+        final int cols = isPhone() ? 3 : 4;
 
-        /* Orders: what the selected ships should do. */
-        LinearLayout orders = newPanelRow(panel, "ORDERS");
-        addPanelKey(orders, "Dock",    SC_D,     COL_ORDER);
-        addPanelKey(orders, "Harvest", SC_H,     COL_ORDER);
-        addPanelKey(orders, "Special", SC_Z,     COL_ORDER);
-        /* Bare ` undoes the last order given (kbCANCEL_ORDERS). */
-        addPanelKey(orders, "Cancel",  SC_GRAVE, COL_ORDER);
-        addPanelDanger(orders, "Kamikaze", SC_K, "Kamikaze");
-        addPanelDanger(orders, "Scuttle",  SC_S, "Scuttle");
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
 
-        /* Fleet: managers and the formation/tactics cyclers. */
-        LinearLayout fleet = newPanelRow(panel, "FLEET");
-        addPanelKey(fleet, "Research",  SC_R,             COL_MANAGE);
-        addPanelKey(fleet, "Launch",    SC_L,             COL_MANAGE);
-        addPanelKey(fleet, "Formation", SC_TAB,           COL_MANAGE, true);
-        addPanelKey(fleet, "Tactic ‹",  SC_LEFTBRACKET,   COL_MANAGE, true);
-        addPanelKey(fleet, "Tactic ›",  SC_RIGHTBRACKET,  COL_MANAGE, true);
-        addPanelKey(fleet, "Overlay",   SC_CAPSLOCK,      COL_MANAGE, true);
-
-        /* Selection: jump the selection around without hunting for ships. */
-        LinearLayout select = newPanelRow(panel, "SELECT");
-        addPanelKey(select, "Mothership", SC_HOME, COL_MANAGE);
-        addPanelKey(select, "All visible", SC_E,   COL_MANAGE);
-        addPanelKey(select, "Prev",        SC_C,   COL_MANAGE, true);
-        addPanelKey(select, "Next",        SC_V,   COL_MANAGE, true);
+        /* Bottom-up priority: the drawer opens upwards from the thumb, so the
+           rows you reach for most sit lowest, nearest to it. */
+        LinearLayout select = drawerSection(inner, "SELECT", cols);
+        drawerKey(select, "Mothership", SC_HOME, COL_MANAGE, false);
+        drawerKey(select, "All visible", SC_E,   COL_MANAGE, false);
+        drawerKey(select, "Prev",        SC_C,   COL_MANAGE, true);
+        drawerKey(select, "Next",        SC_V,   COL_MANAGE, true);
         /* Shift+` = select none. With Shift already latched the modifier is
            down, so sending it again (and scheduling its release) would fight
            the latch -- send the bare key in that case. */
-        addPanelAction(select, "Deselect", COL_MANAGE, new Runnable() {
+        drawerAction(select, "Deselect", COL_MANAGE, false, new Runnable() {
             @Override public void run() {
                 if (shiftLatched) {
                     nativeInjectSDLScancode(SC_GRAVE, true);
@@ -346,48 +380,103 @@ public class HomeworldActivity extends SDLActivity {
                     nativeInjectModifiedKey(SC_LSHIFT, SC_GRAVE);
                 }
             }
-        }, false);
-        addPanelAction(select, "Help", COL_INPUT, new Runnable() {
+        });
+        drawerAction(select, "Help", COL_INPUT, true, new Runnable() {
             @Override public void run() { showHelpDialog(); }
-        }, true);
+        });
 
-        /* Hot-key groups: tap recalls, long-press assigns the selection. */
-        LinearLayout groups = newPanelRow(panel, "GROUPS");
-        for (int n = 1; n <= 5; n++) {
-            addPanelGroup(groups, n);
-        }
-        TextView hint = new TextView(this);
-        hint.setText("tap = select · hold = assign");
-        hint.setTextColor(Color.argb(190, 190, 190, 190));
-        hint.setTextSize(11);
-        hint.setPadding(dp(6), 0, dp(6), 0);
-        groups.addView(hint);
+        LinearLayout fleet = drawerSection(inner, "FLEET", cols);
+        drawerKey(fleet, "Research",  SC_R,            COL_MANAGE, false);
+        drawerKey(fleet, "Launch",    SC_L,            COL_MANAGE, false);
+        drawerKey(fleet, "Formation", SC_TAB,          COL_MANAGE, true);
+        drawerKey(fleet, "Tactic ‹",  SC_LEFTBRACKET,  COL_MANAGE, true);
+        drawerKey(fleet, "Tactic ›",  SC_RIGHTBRACKET, COL_MANAGE, true);
+        drawerKey(fleet, "Overlay",   SC_CAPSLOCK,     COL_MANAGE, true);
+        drawerKeyMouse(fleet, "RMB", SDL_BUTTON_RIGHT, COL_INPUT);
+        drawerKey(fleet, "Menu", SC_ESCAPE, COL_INPUT, false);
 
-        return panel;
+        LinearLayout groups = drawerSection(inner, "GROUPS · tap recalls, hold assigns", cols);
+        for (int n = 1; n <= 5; n++) drawerGroup(groups, n);
+
+        LinearLayout orders = drawerSection(inner, "ORDERS", cols);
+        drawerKey(orders, "Dock",    SC_D,     COL_ORDER, false);
+        drawerKey(orders, "Harvest", SC_H,     COL_ORDER, false);
+        drawerKey(orders, "Special", SC_Z,     COL_ORDER, false);
+        /* Bare ` undoes the last order given (kbCANCEL_ORDERS). */
+        drawerKey(orders, "Cancel",  SC_GRAVE, COL_ORDER, false);
+        drawerDanger(orders, "Kamikaze", SC_K, "Kamikaze");
+        drawerDanger(orders, "Scuttle",  SC_S, "Scuttle");
+
+        /* Cap the height so the card can never swallow the battle; it scrolls
+           past that. */
+        ScrollView scroll = new ScrollView(this) {
+            @Override protected void onMeasure(int wSpec, int hSpec) {
+                int max = (int) (mLayout.getHeight() * 0.62f);
+                if (max > 0) {
+                    hSpec = MeasureSpec.makeMeasureSpec(max, MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(wSpec, hSpec);
+            }
+        };
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(inner, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(16));
+        bg.setColor(Color.argb(215, 12, 14, 20));
+        bg.setStroke(dp(1), Color.argb(110, 190, 200, 220));
+        card.setBackground(bg);
+        card.setPadding(dp(10), dp(8), dp(10), dp(10));
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                return true;     /* the card itself is not "outside" -- don't close */
+            }
+        });
+        return card;
     }
 
-    /** A labelled, horizontally scrollable row inside the command panel. */
-    private LinearLayout newPanelRow(LinearLayout panel, String label) {
-        LinearLayout line = newRow();
-
+    /** A titled block in the drawer. Returns a holder the drawer* helpers add
+     *  buttons to; they wrap onto a new row every `cols` buttons. */
+    private LinearLayout drawerSection(LinearLayout inner, String title, int cols) {
         TextView tag = new TextView(this);
-        tag.setText(label);
-        tag.setTextColor(Color.argb(190, 170, 170, 170));
+        tag.setText(title);
+        tag.setTextColor(Color.argb(190, 165, 175, 190));
         tag.setTextSize(10);
         tag.setTypeface(tag.getTypeface(), Typeface.BOLD);
-        tag.setWidth(dp(58));
-        line.addView(tag);
+        tag.setPadding(dp(4), inner.getChildCount() == 0 ? 0 : dp(10), 0, dp(4));
+        inner.addView(tag);
 
-        LinearLayout buttons = newRow();
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.addView(buttons, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        line.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout holder = new LinearLayout(this);
+        holder.setOrientation(LinearLayout.VERTICAL);
+        holder.setTag(Integer.valueOf(cols));
+        inner.addView(holder);
+        return holder;
+    }
 
-        panel.addView(line, rowParams(panel.getChildCount() == 0 ? 0 : dp(4)));
-        return buttons;
+    /** Append a button to a section, opening a new row when the current one is
+     *  full. Fixed-size cells keep the grid honest without a layout pass. */
+    private void drawerAdd(LinearLayout holder, Button b) {
+        int cols = ((Integer) holder.getTag()).intValue();
+        LinearLayout row;
+        if (holder.getChildCount() == 0
+                || ((LinearLayout) holder.getChildAt(holder.getChildCount() - 1)).getChildCount() >= cols) {
+            row = newRow();
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = holder.getChildCount() == 0 ? 0 : dp(6);
+            holder.addView(row, rlp);
+        } else {
+            row = (LinearLayout) holder.getChildAt(holder.getChildCount() - 1);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(92), dp(46));
+        lp.rightMargin = dp(6);
+        row.addView(b, lp);
     }
 
     /* -------------------------------------------------------------- buttons */
@@ -421,21 +510,50 @@ public class HomeworldActivity extends SDLActivity {
         return bg;
     }
 
-    /** Quick-bar sized button. */
-    private Button newBarButton(String label, int accent) {
-        return newButton(label, accent, 15, dp(13), dp(8));
+    /** Round thumb target. Circles, not rectangles: a thumb lands by feel, and
+     *  a round target reads the same from every direction. Sizes are all at or
+     *  above the 48dp Android touch-target floor, primaries well above it. */
+    private Button newRoundButton(String label, int accent, int sizePx, float sizeSp) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(sizeSp);
+        b.setTypeface(b.getTypeface(), Typeface.BOLD);
+        b.setAllCaps(false);
+        b.setPadding(0, 0, 0, 0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(0);
+        b.setHapticFeedbackEnabled(true);
+        b.setBackground(round(accent, false));
+        b.setAlpha(0.85f);
+        b.setLayoutParams(new LinearLayout.LayoutParams(sizePx, sizePx));
+        return b;
     }
 
-    /** Command-panel sized button (denser: more commands, less real estate). */
-    private Button newPanelButton(String label, int accent) {
-        return newButton(label, accent, 13, dp(10), dp(6));
+    private GradientDrawable round(int accent, boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(active
+                ? Color.argb(215, Color.red(accent) / 3, Color.green(accent) / 3, Color.blue(accent) / 3)
+                : Color.argb(150, 8, 10, 14));
+        bg.setStroke(dp(2), active ? accent : Color.argb(200, Color.red(accent),
+                                                          Color.green(accent), Color.blue(accent)));
+        return bg;
     }
 
-    private void addToRow(LinearLayout row, Button b) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(6);
-        row.addView(b, lp);
+    /** Drawer cell: a wide rounded rectangle, because these carry whole words. */
+    private Button newDrawerButton(String label, int accent) {
+        return newButton(label, accent, 12, dp(4), dp(2));
+    }
+
+    /** Add a round button to a thumb cluster, keeping the diameter newRoundButton
+     *  already put on its layout params. */
+    private void addToCluster(LinearLayout cluster, Button b) {
+        ViewGroup.LayoutParams existing = b.getLayoutParams();
+        int size = (existing != null && existing.width > 0) ? existing.width : dp(50);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+        lp.leftMargin = cluster.getChildCount() == 0 ? 0 : dp(8);
+        cluster.addView(b, lp);
     }
 
     /** Short vibration so a press registers even when the button is under a
@@ -446,21 +564,22 @@ public class HomeworldActivity extends SDLActivity {
 
     /** Press-and-hold button: the key (or mouse button) is down for exactly as
      *  long as the finger is, which is what modifier-style and repeatable
-     *  commands need. */
-    private void bindHold(final Button b, final int code, final boolean isMouse, final int accent) {
+     *  commands need. `oval` picks which of the two shapes to redraw on press. */
+    private void bindHold(final Button b, final int code, final boolean isMouse,
+                          final int accent, final boolean oval) {
         b.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 int a = ev.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
                     if (isMouse) nativeInjectSDLMouseButton(code, true);
                     else         nativeInjectSDLScancode(code, true);
-                    v.setBackground(pill(accent, true));
+                    v.setBackground(oval ? round(accent, true) : pill(accent, true));
                     v.setAlpha(1.0f);
                     tick(v);
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                     if (isMouse) nativeInjectSDLMouseButton(code, false);
                     else         nativeInjectSDLScancode(code, false);
-                    v.setBackground(pill(accent, false));
+                    v.setBackground(oval ? round(accent, false) : pill(accent, false));
                     v.setAlpha(0.85f);
                 }
                 return true;
@@ -468,22 +587,22 @@ public class HomeworldActivity extends SDLActivity {
         });
     }
 
-    /** Tap button: runs an action on press. `keepPanel` marks the commands you
+    /** Tap button: runs an action on press. `keepOpen` marks the commands you
      *  normally fire several times in a row (cyclers, groups, Help), which do
-     *  not auto-close the command panel. */
+     *  not close the drawer behind them. */
     private void bindTap(final Button b, final int accent, final Runnable action,
-                         final boolean keepPanel) {
+                         final boolean keepOpen, final boolean oval) {
         b.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 int a = ev.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
                     action.run();
-                    v.setBackground(pill(accent, true));
+                    v.setBackground(oval ? round(accent, true) : pill(accent, true));
                     v.setAlpha(1.0f);
                     tick(v);
-                    if (!keepPanel) closePanel();
+                    if (!keepOpen) setDrawerOpen(false);
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                    v.setBackground(pill(accent, false));
+                    v.setBackground(oval ? round(accent, false) : pill(accent, false));
                     v.setAlpha(0.85f);
                 }
                 return true;
@@ -491,50 +610,56 @@ public class HomeworldActivity extends SDLActivity {
         });
     }
 
-    private void addKeyButton(LinearLayout row, String label, int code, int accent, boolean isMouse) {
-        Button b = newBarButton(label, accent);
-        bindHold(b, code, isMouse, accent);
-        addToRow(row, b);
+    /** Round cluster button that holds a key down while pressed. */
+    private void addRoundKey(LinearLayout cluster, String label, int scancode,
+                             int accent, int size) {
+        Button b = newRoundButton(label, accent, size, 13);
+        bindHold(b, scancode, false, accent, true);
+        addToCluster(cluster, b);
     }
 
-    private void addActionButton(LinearLayout row, String label, int accent, Runnable action) {
-        Button b = newBarButton(label, accent);
-        bindTap(b, accent, action, true);
-        addToRow(row, b);
+    /** Round cluster button that fires an action. */
+    private void addRoundAction(LinearLayout cluster, String label, int accent,
+                                int size, Runnable action) {
+        Button b = newRoundButton(label, accent, size, 14);
+        bindTap(b, accent, action, true, true);
+        addToCluster(cluster, b);
     }
 
-    private void addPanelKey(LinearLayout row, String label, int scancode, int accent) {
-        addPanelKey(row, label, scancode, accent, false);
-    }
-
-    /** `keepPanel` is for the commands you tap repeatedly -- cycling formation,
-     *  tactics or the selection -- which would be miserable if every press
-     *  folded the panel away. Everything else is a one-shot order, so the panel
-     *  closes and hands the screen back to the battle. */
-    private void addPanelKey(LinearLayout row, String label, final int scancode,
-                             int accent, boolean keepPanel) {
-        Button b = newPanelButton(label, accent);
+    /** `keepOpen` is for the commands you tap repeatedly -- cycling formation,
+     *  tactics or the selection -- which would be miserable if every press shut
+     *  the drawer. Everything else is a one-shot order, so the drawer closes and
+     *  hands the screen back to the battle. */
+    private void drawerKey(LinearLayout holder, String label, final int scancode,
+                           int accent, boolean keepOpen) {
+        Button b = newDrawerButton(label, accent);
         bindTap(b, accent, new Runnable() {
             @Override public void run() {
                 nativeInjectSDLScancode(scancode, true);
                 nativeInjectSDLScancode(scancode, false);
             }
-        }, keepPanel);
-        addToRow(row, b);
+        }, keepOpen, false);
+        drawerAdd(holder, b);
     }
 
-    private void addPanelAction(LinearLayout row, String label, int accent,
-                                Runnable action, boolean keepPanel) {
-        Button b = newPanelButton(label, accent);
-        bindTap(b, accent, action, keepPanel);
-        addToRow(row, b);
+    private void drawerKeyMouse(LinearLayout holder, String label, int button, int accent) {
+        Button b = newDrawerButton(label, accent);
+        bindHold(b, button, true, accent, false);
+        drawerAdd(holder, b);
+    }
+
+    private void drawerAction(LinearLayout holder, String label, int accent,
+                              boolean keepOpen, Runnable action) {
+        Button b = newDrawerButton(label, accent);
+        bindTap(b, accent, action, keepOpen, false);
+        drawerAdd(holder, b);
     }
 
     /** Irreversible orders (Scuttle, Kamikaze) need a deliberate long-press:
      *  a stray tap on a crowded overlay must not cost you a fleet. */
-    private void addPanelDanger(LinearLayout row, final String label,
-                                final int scancode, final String what) {
-        final Button b = newPanelButton(label, COL_DANGER);
+    private void drawerDanger(LinearLayout holder, final String label,
+                              final int scancode, final String what) {
+        final Button b = newDrawerButton(label, COL_DANGER);
         b.setOnTouchListener(new View.OnTouchListener() {
             private final Handler h = new Handler(getMainLooper());
             private final Runnable fire = new Runnable() {
@@ -543,7 +668,7 @@ public class HomeworldActivity extends SDLActivity {
                     nativeInjectSDLScancode(scancode, false);
                     b.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     toast(what + " ordered");
-                    closePanel();
+                    setDrawerOpen(false);
                 }
             };
             private boolean fired = false;
@@ -569,14 +694,14 @@ public class HomeworldActivity extends SDLActivity {
                 return true;
             }
         });
-        addToRow(row, b);
+        drawerAdd(holder, b);
     }
 
     /** Hot-key group N: tap recalls the group, long-press assigns the current
      *  selection to it -- the touch equivalent of digit / Ctrl+digit. */
-    private void addPanelGroup(LinearLayout row, final int n) {
+    private void drawerGroup(LinearLayout holder, final int n) {
         final int scancode = SC_1 + (n - 1);
-        final Button b = newPanelButton(String.valueOf(n), COL_GROUP);
+        final Button b = newDrawerButton(String.valueOf(n), COL_GROUP);
         b.setOnTouchListener(new View.OnTouchListener() {
             private final Handler h = new Handler(getMainLooper());
             private boolean assigned = false;
@@ -608,36 +733,36 @@ public class HomeworldActivity extends SDLActivity {
                 return true;
             }
         });
-        addToRow(row, b);
+        drawerAdd(holder, b);
     }
 
-    /** LMB with conditional dispatch: a normal click, unless attack-mode is on,
-     *  in which case it force-attacks (Ctrl+Shift+LMB) at the cursor. */
-    private void addLmbButton(LinearLayout row) {
-        Button b = newBarButton("LMB", COL_INPUT);
+    /** The big one, nearest the corner: a normal click, unless attack-mode is
+     *  on, in which case it force-attacks (Ctrl+Shift+LMB) at the cursor. */
+    private void addLmbButton(LinearLayout cluster) {
+        Button b = newRoundButton("Tap", COL_INPUT, dp(62), 15);
         b.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 int a = ev.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
                     if (atkMode) nativeForceAttack();
                     else         nativeInjectSDLMouseButton(SDL_BUTTON_LEFT, true);
-                    v.setBackground(pill(COL_INPUT, true));
+                    v.setBackground(round(COL_INPUT, true));
                     v.setAlpha(1.0f);
                     tick(v);
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                     if (!atkMode) nativeInjectSDLMouseButton(SDL_BUTTON_LEFT, false);
-                    v.setBackground(pill(COL_INPUT, false));
+                    v.setBackground(round(COL_INPUT, false));
                     v.setAlpha(0.85f);
                 }
                 return true;
             }
         });
-        addToRow(row, b);
+        addToCluster(cluster, b);
     }
 
     /** Shift as a latch rather than a hold (see shiftLatched). */
-    private void addShiftButton(LinearLayout row) {
-        shiftBtn = newBarButton("⇧", COL_INPUT);
+    private void addShiftButton(LinearLayout cluster) {
+        shiftBtn = newRoundButton("⇧", COL_INPUT, dp(50), 16);
         shiftBtn.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -647,7 +772,7 @@ public class HomeworldActivity extends SDLActivity {
                 return true;
             }
         });
-        addToRow(row, shiftBtn);
+        addToCluster(cluster, shiftBtn);
     }
 
     private void setShiftLatched(boolean on) {
@@ -655,60 +780,28 @@ public class HomeworldActivity extends SDLActivity {
         shiftLatched = on;
         nativeInjectSDLScancode(SC_LSHIFT, on);
         if (shiftBtn != null) {
-            shiftBtn.setBackground(pill(COL_INPUT, on));
+            shiftBtn.setBackground(round(COL_INPUT, on));
             shiftBtn.setAlpha(on ? 1.0f : 0.85f);
         }
     }
 
-    /** Attack-mode latch: turns LMB (and a drag on the game surface) into a
-     *  force-attack until pressed again. Glows red while armed. */
-    private void addAtkButton(LinearLayout row) {
-        atkBtn = newBarButton("Atk", COL_ORDER);
+    /** Attack-mode latch: turns the Tap button (and a drag on the game surface)
+     *  into a force-attack until pressed again. Glows red while armed. */
+    private void addAtkButton(LinearLayout cluster) {
+        atkBtn = newRoundButton("Atk", COL_ORDER, dp(56), 14);
         atkBtn.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     atkMode = !atkMode;
                     nativeSetAtkMode(atkMode);
-                    atkBtn.setBackground(pill(atkMode ? COL_DANGER : COL_ORDER, atkMode));
+                    atkBtn.setBackground(round(atkMode ? COL_DANGER : COL_ORDER, atkMode));
                     atkBtn.setAlpha(atkMode ? 1.0f : 0.85f);
                     tick(v);
                 }
                 return true;
             }
         });
-        addToRow(row, atkBtn);
-    }
-
-    /** "⋯" opens/closes the command panel. */
-    private void addPanelToggleButton(LinearLayout row) {
-        panelToggleBtn = newBarButton("⋯", COL_INPUT);
-        panelToggleBtn.setOnTouchListener(new View.OnTouchListener() {
-            @Override public boolean onTouch(View v, MotionEvent ev) {
-                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    setPanelVisible(!panelVisible);
-                    tick(v);
-                }
-                return true;
-            }
-        });
-        addToRow(row, panelToggleBtn);
-    }
-
-    private void setPanelVisible(boolean on) {
-        panelVisible = on;
-        if (commandPanel != null) {
-            commandPanel.setVisibility(on ? View.VISIBLE : View.GONE);
-        }
-        if (panelToggleBtn != null) {
-            panelToggleBtn.setBackground(pill(COL_INPUT, on));
-            panelToggleBtn.setAlpha(on ? 1.0f : 0.85f);
-        }
-    }
-
-    /** Close the panel after a one-shot command so it stops covering the view.
-     *  Cyclers, groups and Help opt out of this (see bindTap's keepPanel). */
-    private void closePanel() {
-        if (panelVisible) setPanelVisible(false);
+        addToCluster(cluster, atkBtn);
     }
 
     private void toast(String msg) {
@@ -830,24 +923,26 @@ public class HomeworldActivity extends SDLActivity {
           + "  press + hold  order wheel at your thumb (needs a selection):\n"
           + "                Move, Attack, Dock, Cancel, Harvest, Special\n"
           + "                tap anywhere outside it to dismiss\n\n"
-          + "QUICK BAR\n"
-          + "  LMB / RMB     click at the cursor\n"
-          + "  ⇧             latches Shift on (add to selection); tap again to release\n"
-          + "  Esc           game menu\n"
-          + "  Sensors       sensors manager\n"
+          + "RIGHT THUMB -- act\n"
+          + "  Tap           click at the cursor\n"
           + "  Move          movement disk for the selection\n"
-          + "  Atk           latches force-attack: LMB and drags attack\n"
-          + "  Focus / Build focus on selection / build manager\n"
-          + "  ⋯             open the command panel\n"
-          + "  ‹ / ›         hide or show the whole bar\n\n"
-          + "COMMAND PANEL\n"
+          + "  Atk           latches force-attack: Tap and drags attack\n"
+          + "  ⋯             open the drawer\n\n"
+          + "LEFT THUMB -- look\n"
+          + "  Sens          sensors manager\n"
+          + "  Bld           build manager\n"
+          + "  Focus         focus the camera on the selection\n"
+          + "  ⇧             latches Shift on (add to selection); tap to release\n"
+          + "  ▾ / ▴         hide or show both clusters\n\n"
+          + "DRAWER\n"
           + "  Orders        dock, harvest, ship special, cancel last order\n"
           + "  Kamikaze / Scuttle  hold to confirm -- a tap won't fire them\n"
-          + "  Fleet         research, launch, formation and tactics cycling\n"
+          + "  Fleet         research, launch, formation, tactics, RMB, menu\n"
           + "  Select        mothership, all visible, prev/next, deselect\n"
           + "  Groups        tap a number to recall, hold it to assign\n\n"
-          + "The panel folds away by itself after a one-shot order, and stays\n"
-          + "open for the commands you repeat (formation, tactics, groups).";
+          + "The drawer shuts by itself after a one-shot order, and stays open\n"
+          + "for the commands you repeat (formation, tactics, groups). Tap\n"
+          + "anywhere outside it to close it.";
 
         TextView body = new TextView(this);
         body.setText(text);
@@ -882,20 +977,20 @@ public class HomeworldActivity extends SDLActivity {
         final Runnable poll = new Runnable() {
             private boolean lastInMenu = true;   /* start hidden until in-game */
             @Override public void run() {
-                if (overlayContainer != null) {
+                if (leftCluster != null && rightCluster != null) {
                     boolean inMenu;
                     try { inMenu = nativeIsInMenu(); }
                     catch (Throwable t) { inMenu = true; }
                     if (inMenu != lastInMenu) {
                         lastInMenu = inMenu;
-                        overlayContainer.setVisibility(inMenu ? View.GONE : View.VISIBLE);
+                        showClusters(!inMenu);
                         if (inMenu) {
                             /* Leaving gameplay with a latch still armed would
                                strand a modifier down inside the menus, and an
                                order wheel would be pointing at a battle that
                                isn't on screen any more. */
                             setShiftLatched(false);
-                            closePanel();
+                            setDrawerOpen(false);
                             closeOrderWheel();
                         }
                     }
@@ -903,8 +998,14 @@ public class HomeworldActivity extends SDLActivity {
                 if (overlayPoll != null) overlayPoll.postDelayed(this, 250);
             }
         };
-        overlayContainer.setVisibility(View.GONE);   /* hidden at boot (main menu) */
+        showClusters(false);                         /* hidden at boot (main menu) */
         overlayPoll.postDelayed(poll, 500);
+    }
+
+    private void showClusters(boolean on) {
+        int vis = on ? View.VISIBLE : View.GONE;
+        if (leftCluster  != null) leftCluster.setVisibility(vis);
+        if (rightCluster != null) rightCluster.setVisibility(vis);
     }
 
     /** Grab a WifiManager MulticastLock so the kernel delivers inbound UDP
