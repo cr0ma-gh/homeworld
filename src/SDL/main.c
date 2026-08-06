@@ -1755,11 +1755,21 @@ static int          gokGestureMode = 0;   /* 0 = undecided, 1 = orbit, 2 = zoom 
 static float        gokStartDist = 0.0f;  /* anchor the mode is judged from; re-armed */
 static float        gokStartCenX = 0.0f;  /* whenever the gesture hands over to the   */
 static float        gokStartCenY = 0.0f;  /* other mode                               */
-/* Two-finger orbit feel. The camera takes integer camMouseX/Y, so the fractional
-   part of every event is carried in an accumulator instead of being truncated
-   away (which used to swallow slow drags whole), and the drag speed is tracked
-   so letting go hands the motion over to a short glide. */
-#define GOK_ORBIT_GAIN      0.60f   /* finger px -> camera delta                     */
+/* ---- Touch feel ---------------------------------------------------------
+   Everything governing how hard the glass pushes back, in one place. The gains
+   say how far a movement carries, the thresholds how much of one it takes
+   before anything happens at all -- raise the first pair and lower the second
+   for a screen that reacts sooner and travels further.
+
+   The two-finger orbit takes integer camMouseX/Y, so the fractional part of
+   every event is carried in an accumulator rather than truncated away (which
+   used to swallow slow drags whole), and the drag speed is tracked so letting
+   go hands the motion over to a short glide. */
+#define GOK_PTR_BASE        0.45f   /* cursor travel per finger px at a crawl        */
+#define GOK_PTR_ACCEL       0.10f   /* how quickly that ramps with finger speed      */
+#define GOK_ORBIT_GAIN      0.85f   /* finger px -> camera delta                     */
+#define GOK_ZOOM_GAIN       1.35f   /* pinch ratio amplification (1.0 = 1:1 with the fingers) */
+#define GOK_GESTURE_COMMIT  0.008f  /* fraction of the width before orbit/zoom engages */
 #define GOK_GLIDE_STALE_MS  90      /* gap that counts as "the drag stopped"         */
 #define GOK_GLIDE_MIN       0.35f   /* camMouse units/frame below which we don't glide */
 #define GOK_GLIDE_DECAY     0.92f   /* per frame; ~0.7s of coast from a hard flick   */
@@ -1774,7 +1784,8 @@ static float        gokGlideY = 0.0f;
 /* Press-and-hold on the battle view opens the order wheel at the cursor. Held
    long enough without travelling, with ships selected and nothing else claiming
    the finger. */
-#define GOK_HOLD_MS         420     /* hold before the wheel opens                   */
+#define GOK_HOLD_MS         380     /* hold before the wheel opens; stays clear of the
+                                       300ms tap window so a slow tap isn't an order */
 #define GOK_HOLD_SLOP       0.010f  /* fraction of the screen width the finger may drift */
 static bool32       gokWheelOpen = FALSE;   /* TRUE while the order wheel is up      */
 static float        gokPinchPrevDist = 0.0f;
@@ -2279,15 +2290,14 @@ void HandleEvent(SDL_Event const* pEvent) {
                 float dxe = (pEvent->tfinger.x - gokLastFingerX) * (float)MAIN_WindowWidth;
                 float dye = (pEvent->tfinger.y - gokLastFingerY) * (float)MAIN_WindowHeight;
 
-                /* Pointer-acceleration curve. A flat 1.30 base moved the cursor
-                   >1:1 even at the slowest drag, so fine positioning was
-                   imprecise. Use a LOW base (well under 1:1 -> very fine/precise
-                   when moving slowly) with a steeper slope so fast swipes still
-                   cross the screen quickly. mag = per-event finger delta (logical
-                   px). Tune the base lower for finer control, the slope higher
-                   for quicker long swipes. */
+                /* Pointer-acceleration curve. The base stays under 1:1 so a slow
+                   drag is finer than the finger and small corrections are
+                   possible at all; the slope carries fast swipes across the
+                   screen. mag = per-event finger delta (logical px). Lower the
+                   base for finer control, raise the slope for quicker swipes;
+                   both live with the rest of the feel constants above. */
                 float mag   = SDL_sqrtf(dxe * dxe + dye * dye);
-                float scale = 0.30f + mag * 0.07f;
+                float scale = GOK_PTR_BASE + mag * GOK_PTR_ACCEL;
                 dxe *= scale;
                 dye *= scale;
 
@@ -2367,7 +2377,7 @@ void HandleEvent(SDL_Event const* pEvent) {
                 float dist   = gokPinchDistance();
                 float cenX   = (gokFingerX[0] + gokFingerX[1]) * 0.5f * (float)MAIN_WindowWidth;
                 float cenY   = (gokFingerY[0] + gokFingerY[1]) * 0.5f * (float)MAIN_WindowHeight;
-                float commit = 0.015f * (float)MAIN_WindowWidth;  /* net px before a mode commits */
+                float commit = GOK_GESTURE_COMMIT * (float)MAIN_WindowWidth;  /* net px before a mode commits */
                 float panX   = cenX - gokCentroidPrevX;
                 float panY   = cenY - gokCentroidPrevY;
 
@@ -2479,6 +2489,11 @@ void HandleEvent(SDL_Event const* pEvent) {
                         float ratio = gokPinchPrevDist / dist;   /* fingers apart -> zoom in */
                         if (ratio < 0.5f) ratio = 0.5f;          /* clamp a bad sample       */
                         if (ratio > 2.0f) ratio = 2.0f;
+                        /* Amplify around 1.0 rather than scaling the ratio itself, so
+                           "no change" stays no change. Applied per event and compounded,
+                           this lands very close to ratio^GOK_ZOOM_GAIN overall. */
+                        ratio = 1.0f + (ratio - 1.0f) * GOK_ZOOM_GAIN;
+                        if (ratio < 0.5f) ratio = 0.5f;
                         gokCameraZoomPinch(ratio);
                     }
                 }
