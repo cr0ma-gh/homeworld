@@ -4710,7 +4710,8 @@ void rndFlush(void)
     mouseDraw();
     {
         extern void gokAtkPerFrame(void);
-        gokAtkPerFrame();   /* defers CTRL+SHIFT release after a band-attack drag */
+        gokAtkPerFrame();   /* deferred modifier releases + overlay requests that
+                               must run on the game thread (see src/SDL/main.c) */
     }
 #endif
     glFlush();
