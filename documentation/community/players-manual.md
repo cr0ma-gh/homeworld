@@ -26,6 +26,7 @@ screen. The same reference is available in-game: open the command panel with
 | Two fingers | Drag orbits the camera, pinch zooms. You can switch between the two without lifting your fingers, and a quick flick lets the view coast to a stop |
 | Three fingers | Drag pans the viewpoint across space |
 | Triple-tap | Focuses the camera on the current selection |
+| Press and hold | Opens the order wheel where your thumb is — Move, Attack, Dock, Cancel, Harvest, Special — and points the cursor there, so the order lands on the spot you held. Needs ships selected; tap outside to dismiss |
 
 In menus and dialogs a single finger acts as a direct pointer instead: the
 cursor jumps to where you touch, so menu items are tapped directly.

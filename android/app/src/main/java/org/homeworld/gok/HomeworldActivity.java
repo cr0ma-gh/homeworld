@@ -83,6 +83,7 @@ public class HomeworldActivity extends SDLActivity {
        the modifier is held for a few frames so the engine still sees it when it
        dispatches the key. */
     public native void nativeInjectModifiedKey(int modScancode, int scancode);
+    public native void nativeOrderWheelClosed();      /* the order wheel is off screen again */
     public native boolean nativeIsInMenu();    /* true in front-end/menus, false in live gameplay */
 
     /* "Attack mode" toggle: when ON, the LMB overlay button issues
@@ -106,6 +107,7 @@ public class HomeworldActivity extends SDLActivity {
     private boolean      barVisible        = true;
     private boolean      panelVisible      = false;
     private Handler      overlayPoll       = null;  /* polls nativeIsInMenu() to show/hide */
+    private RelativeLayout orderWheel      = null;  /* press-and-hold order ring, null when down */
 
     /* LAN multiplayer: Android drops inbound UDP broadcast/multicast frames
        unless a MulticastLock is held, which would make Homeworld's broadcast-
@@ -713,6 +715,107 @@ public class HomeworldActivity extends SDLActivity {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
     }
 
+    /* ----------------------------------------------------------- order wheel */
+
+    /** Called from the engine (src/SDL/main.c) when a press-and-hold on the
+     *  battle view asks for the order wheel. The engine has already snapped the
+     *  cursor under the finger and passes that spot in surface pixels, so the
+     *  ring opens where the thumb is and the orders land there too. Arrives on
+     *  the game thread, so hop to the UI thread. */
+    public void gokShowOrderWheel(final int x, final int y) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() { openOrderWheel(x, y); }
+        });
+    }
+
+    /** The wheel: the orders you give a selected fleet, laid out in a ring
+     *  around the cursor so they are a thumb-flick away instead of a reach to
+     *  the corner of the screen. A scrim behind it swallows everything else, so
+     *  a stray tap can't order the fleet somewhere by accident. */
+    private void openOrderWheel(int x, int y) {
+        if (orderWheel != null) closeOrderWheel();
+
+        final int btnW = dp(74);
+        final int btnH = dp(40);
+        final int radius = dp(86);
+
+        orderWheel = new RelativeLayout(this);
+        orderWheel.setBackgroundColor(Color.argb(90, 0, 0, 0));   /* dim the battle a little */
+        orderWheel.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) closeOrderWheel();
+                return true;                                       /* never falls through to the game */
+            }
+        });
+
+        /* Ring order, clockwise from the top. Move and Attack -- the two you
+           actually issue at a point in space -- sit at top and bottom where the
+           thumb lands most easily. */
+        final String[] labels    = { "Move", "Attack", "Dock", "Cancel", "Harvest", "Special" };
+        final int[]    accents   = { COL_ORDER, COL_DANGER, COL_ORDER, COL_ORDER, COL_ORDER, COL_ORDER };
+        final Runnable[] actions = new Runnable[] {
+            new Runnable() { @Override public void run() { nativeMoveShips(); } },
+            new Runnable() { @Override public void run() { nativeForceAttack(); } },
+            keyAction(SC_D),
+            keyAction(SC_GRAVE),
+            keyAction(SC_H),
+            keyAction(SC_Z),
+        };
+
+        int screenW = mLayout.getWidth();
+        int screenH = mLayout.getHeight();
+        for (int i = 0; i < labels.length; i++) {
+            double angle = -Math.PI / 2.0 + (2.0 * Math.PI * i) / labels.length;
+            int bx = x + (int) Math.round(radius * Math.cos(angle)) - btnW / 2;
+            int by = y + (int) Math.round(radius * Math.sin(angle)) - btnH / 2;
+            /* Keep the whole ring on screen when the cursor is near an edge. */
+            if (screenW > 0) bx = Math.max(0, Math.min(bx, screenW - btnW));
+            if (screenH > 0) by = Math.max(0, Math.min(by, screenH - btnH));
+
+            Button b = newButton(labels[i], accents[i], 13, 0, 0);
+            final Runnable action = actions[i];
+            final int accent = accents[i];
+            b.setOnTouchListener(new View.OnTouchListener() {
+                @Override public boolean onTouch(View v, MotionEvent ev) {
+                    int a = ev.getActionMasked();
+                    if (a == MotionEvent.ACTION_DOWN) {
+                        v.setBackground(pill(accent, true));
+                        tick(v);
+                        action.run();
+                        closeOrderWheel();
+                    }
+                    return true;
+                }
+            });
+
+            RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(btnW, btnH);
+            lp.leftMargin = bx;
+            lp.topMargin  = by;
+            orderWheel.addView(b, lp);
+        }
+
+        mLayout.addView(orderWheel, new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        orderWheel.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+    }
+
+    private Runnable keyAction(final int scancode) {
+        return new Runnable() {
+            @Override public void run() {
+                nativeInjectSDLScancode(scancode, true);
+                nativeInjectSDLScancode(scancode, false);
+            }
+        };
+    }
+
+    private void closeOrderWheel() {
+        if (orderWheel != null) {
+            mLayout.removeView(orderWheel);
+            orderWheel = null;
+        }
+        nativeOrderWheelClosed();
+    }
+
     /** Gesture + command reference. Touch controls are invisible by nature, so
      *  there has to be somewhere to read what the screen responds to. */
     private void showHelpDialog() {
@@ -723,7 +826,10 @@ public class HomeworldActivity extends SDLActivity {
           + "                switch between the two without lifting; a quick\n"
           + "                flick lets the view coast to a stop\n"
           + "  3 fingers     drag = pan across space\n"
-          + "  triple-tap    focus the camera on the selection\n\n"
+          + "  triple-tap    focus the camera on the selection\n"
+          + "  press + hold  order wheel at your thumb (needs a selection):\n"
+          + "                Move, Attack, Dock, Cancel, Harvest, Special\n"
+          + "                tap anywhere outside it to dismiss\n\n"
           + "QUICK BAR\n"
           + "  LMB / RMB     click at the cursor\n"
           + "  ⇧             latches Shift on (add to selection); tap again to release\n"
@@ -785,9 +891,12 @@ public class HomeworldActivity extends SDLActivity {
                         overlayContainer.setVisibility(inMenu ? View.GONE : View.VISIBLE);
                         if (inMenu) {
                             /* Leaving gameplay with a latch still armed would
-                               strand a modifier down inside the menus. */
+                               strand a modifier down inside the menus, and an
+                               order wheel would be pointing at a battle that
+                               isn't on screen any more. */
                             setShiftLatched(false);
                             closePanel();
+                            closeOrderWheel();
                         }
                     }
                 }
@@ -818,8 +927,10 @@ public class HomeworldActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
-        /* Don't leave a latched modifier held across a task switch. */
+        /* Don't leave a latched modifier held, or a wheel open, across a task
+           switch -- the engine's touch layer would still think it owns the glass. */
         setShiftLatched(false);
+        closeOrderWheel();
         super.onPause();
     }
 

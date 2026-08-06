@@ -49,6 +49,7 @@
 #include "ResearchGUI.h"
 #include "resource.h"
 #include "rinit.h"
+#include "Select.h"
 #include "Sensors.h"
 #include "SoundEvent.h"
 #include "soundlow.h"
@@ -1770,6 +1771,12 @@ static float        gokOrbitVelY = 0.0f;
 static Uint32       gokOrbitLastMs = 0;
 static float        gokGlideX = 0.0f;       /* live glide, camMouse units per frame  */
 static float        gokGlideY = 0.0f;
+/* Press-and-hold on the battle view opens the order wheel at the cursor. Held
+   long enough without travelling, with ships selected and nothing else claiming
+   the finger. */
+#define GOK_HOLD_MS         420     /* hold before the wheel opens                   */
+#define GOK_HOLD_SLOP       0.010f  /* fraction of the screen width the finger may drift */
+static bool32       gokWheelOpen = FALSE;   /* TRUE while the order wheel is up      */
 static float        gokPinchPrevDist = 0.0f;
 static float        gokCentroidPrevX = 0.0f;
 static float        gokCentroidPrevY = 0.0f;
@@ -1960,6 +1967,48 @@ Java_org_homeworld_gok_HomeworldActivity_nativeInjectModifiedKey(
     gokModReleaseDelay = 6;
 }
 
+/* Ask the Java side to put the order wheel on screen at (x,y) in surface
+   pixels. Runs on the game thread, which SDL has already attached to the VM;
+   HomeworldActivity.gokShowOrderWheel hops to the UI thread itself. */
+static void gokShowOrderWheel(sdword x, sdword y)
+{
+    JNIEnv  *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jobject  activity;
+    jclass   clazz;
+    jmethodID mid;
+
+    if (env == NULL)
+    {
+        return;
+    }
+    activity = (jobject)SDL_AndroidGetActivity();
+    if (activity == NULL)
+    {
+        return;
+    }
+    clazz = (*env)->GetObjectClass(env, activity);
+    mid   = (*env)->GetMethodID(env, clazz, "gokShowOrderWheel", "(II)V");
+    if (mid != NULL)
+    {
+        (*env)->CallVoidMethod(env, activity, mid, (jint)x, (jint)y);
+    }
+    else
+    {
+        (*env)->ExceptionClear(env);   /* no such method: don't poison the thread */
+    }
+    (*env)->DeleteLocalRef(env, clazz);
+    (*env)->DeleteLocalRef(env, activity);
+}
+
+/* The wheel closed (dismissed, or an order was picked): let the touch layer
+   treat the glass as gameplay again. */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeOrderWheelClosed(JNIEnv *env, jobject obj)
+{
+    (void)env; (void)obj;
+    gokWheelOpen = FALSE;
+}
+
 /* True when NOT in live gameplay (no mission running, or a front-end menu is
    layered on top). Polled by the Java overlay so the on-screen control buttons
    are shown only in-game and hidden in menus (where they just clutter/overlap
@@ -1999,6 +2048,50 @@ void gokAtkPerFrame(void)
                 keyPressUp(gokModHeld);
             }
             gokModHeld = SDL_SCANCODE_UNKNOWN;
+        }
+    }
+    if (gokTouchCount == 1 && !gokLongPressFired && !gokFinger0LmbDown &&
+        !gokMenuPointer && !gokWheelOpen && !mouseDisabled && GOK_IN_GAMEPLAY() &&
+        piePointSpecMode == GOK_PSM_IDLE && selSelected.numShips > 0 &&
+        (SDL_GetTicks() - gokFinger0DownMs) >= GOK_HOLD_MS)
+    {
+        /* Press and hold on the battle view: snap the cursor under the finger
+           and open the order wheel there. Gameplay is otherwise trackpad-style
+           -- the cursor trails the finger from wherever it already was, which
+           is what makes fine aiming possible -- so cursor and finger sit in
+           different places. Opening the wheel at the cursor would be correct
+           (that is where the orders land) but would make the player reach
+           across the screen for it; opening it at the finger without moving the
+           cursor would aim "attack here" somewhere they aren't pointing.
+           Snapping first collapses the two: hold, and the fleet is ordered
+           where your thumb is, with the ring around it.
+
+           Checked per frame rather than on a touch event because a finger
+           holding still generates no events at all. The band-select drag has a
+           smaller travel threshold, so by the time it engages gokFinger0LmbDown
+           is set and we never get here: a drag selects, a hold orders, and they
+           cannot both win. */
+        float hx = (gokLastFingerX - gokFinger0DownX) * (float)MAIN_WindowWidth;
+        float hy = (gokLastFingerY - gokFinger0DownY) * (float)MAIN_WindowHeight;
+        if (gokLastFingerX >= 0.0f &&
+            SDL_sqrtf(hx * hx + hy * hy) <= GOK_HOLD_SLOP * (float)MAIN_WindowWidth)
+        {
+            sdword wx = (sdword)(gokLastFingerX * (float)MAIN_WindowWidth);
+            sdword wy = (sdword)(gokLastFingerY * (float)MAIN_WindowHeight);
+            if (wx < 0) wx = 0;
+            if (wy < 0) wy = 0;
+            if (wx > MAIN_WindowWidth  - 1) wx = MAIN_WindowWidth  - 1;
+            if (wy > MAIN_WindowHeight - 1) wy = MAIN_WindowHeight - 1;
+
+            mousePositionSet(wx, wy);
+            gokTrackX = wx;             /* keep the trackpad's own idea of the */
+            gokTrackY = wy;             /* cursor in step with the snap        */
+            mouseCursorShow();
+            mouseClipToRect(NULL);
+
+            gokLongPressFired = TRUE;   /* also keeps the release from counting as a tap */
+            gokWheelOpen      = TRUE;
+            gokShowOrderWheel(wx, wy);
         }
     }
     if (gokGlideX != 0.0f || gokGlideY != 0.0f)
@@ -2153,7 +2246,7 @@ void HandleEvent(SDL_Event const* pEvent) {
                no jump on a new touch). In-game, once the finger has drifted past
                the tap threshold, anchor a band-select LMB-down at the cursor's
                position when the finger landed, then keep tracking. */
-            if (gokTouchCount == 1 && !mouseDisabled)
+            if (gokTouchCount == 1 && !mouseDisabled && !gokWheelOpen)
             {
                 if (gokMenuPointer)
                 {
