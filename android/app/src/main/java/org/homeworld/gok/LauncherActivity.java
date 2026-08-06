@@ -13,6 +13,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -45,8 +46,9 @@ public class LauncherActivity extends Activity {
     };
     private static final String REQUIRED_FILE = "Homeworld.big";
 
-    private TextView statusView;
-    private Button   pickButton;
+    private TextView    statusView;
+    private Button      pickButton;
+    private ProgressBar progressView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,12 +88,23 @@ public class LauncherActivity extends Activity {
             @Override public void onClick(View v) { pickDataFolder(); }
         });
 
+        /* The retail archives run to hundreds of megabytes and the copy can
+           take minutes; without a progress bar the screen looks frozen and
+           people kill the app half way through. */
+        progressView = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressView.setMax(100);
+        progressView.setVisibility(View.GONE);
+
         root.addView(title, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(statusView, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(pickButton, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams progressLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        progressLp.topMargin = pad;
+        root.addView(progressView, progressLp);
         setContentView(root);
     }
 
@@ -128,6 +141,8 @@ public class LauncherActivity extends Activity {
         } catch (Exception ignored) { /* not fatal; we only read during this session */ }
 
         pickButton.setEnabled(false);
+        progressView.setProgress(0);
+        progressView.setVisibility(View.VISIBLE);
         statusView.setText("Copying game data…");
         new Thread(new Runnable() {
             @Override public void run() { copyAndLaunch(tree); }
@@ -154,18 +169,37 @@ public class LauncherActivity extends Activity {
                 if (child.isFile() && name != null) byName.put(name.toLowerCase(), child);
             }
 
-            int copied = 0;
+            /* Size everything up front so the progress bar tracks the whole
+               install rather than restarting per file. */
+            long totalBytes = 0;
+            for (String canonical : DATA_FILES) {
+                DocumentFile src = byName.get(canonical.toLowerCase());
+                if (src != null) totalBytes += Math.max(0, src.length());
+            }
+
+            int  copied = 0;
+            long doneBytes = 0;
             for (String canonical : DATA_FILES) {
                 DocumentFile src = byName.get(canonical.toLowerCase());
                 if (src == null) continue;
                 File dest = new File(outDir, canonical);
                 Log.i("GoK", "Copying " + canonical + " (" + src.length() + " bytes)");
+                publishProgress(canonical, doneBytes, totalBytes);
                 try (InputStream in = getContentResolver().openInputStream(src.getUri());
                      OutputStream out = new FileOutputStream(dest)) {
                     if (in == null) throw new Exception("Cannot open " + canonical);
                     byte[] buf = new byte[1 << 16];
                     int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    long sinceReport = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        doneBytes   += n;
+                        sinceReport += n;
+                        if (sinceReport >= (4 << 20)) {   /* ~every 4 MB */
+                            sinceReport = 0;
+                            publishProgress(canonical, doneBytes, totalBytes);
+                        }
+                    }
                     copied++;
                 } catch (Exception e) {
                     dest.delete();   /* don't leave a partial file behind */
@@ -191,11 +225,30 @@ public class LauncherActivity extends Activity {
                     startGame();
                 } else {
                     pickButton.setEnabled(true);
+                    progressView.setVisibility(View.GONE);
                     statusView.setText(err);
                     Toast.makeText(LauncherActivity.this, err, Toast.LENGTH_LONG).show();
                 }
             }
         });
+    }
+
+    /** Push copy progress to the UI thread: which file, how far along, and the
+     *  MB counter people actually watch to know it hasn't stalled. */
+    private void publishProgress(final String file, final long done, final long total) {
+        final int pct = total > 0 ? (int) ((done * 100L) / total) : 0;
+        final String text = "Copying " + file + "…\n"
+                          + mb(done) + " / " + mb(total) + " MB";
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                if (statusView   != null) statusView.setText(text);
+                if (progressView != null) progressView.setProgress(pct);
+            }
+        });
+    }
+
+    private static String mb(long bytes) {
+        return String.valueOf(bytes / (1024 * 1024));
     }
 
     private void startGame() {

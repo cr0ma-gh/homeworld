@@ -1741,6 +1741,9 @@ static sdword       gokTrackY = 0;
 static bool32       gokAtkMode        = FALSE;  /* set from Java via nativeSetAtkMode */
 static bool32       gokAtkBandHeld    = FALSE;  /* TRUE while CTRL+SHIFT held for band-attack */
 static sdword       gokAtkReleaseDelay = 0;     /* frames remaining before releasing CTRL+SHIFT */
+static volatile sdword gokModReleaseDelay = 0;     /* frames remaining before releasing gokModHeld  */
+static volatile SDL_Scancode gokModHeld = SDL_SCANCODE_UNKNOWN;  /* modifier an overlay command is holding */
+static volatile bool32 gokMoveRequest  = FALSE; /* "Move" tapped: raise the movement disk next frame */
 static float        gokLastFingerX = 0.0f;      /* for trackpad-mode (menu) deltas  */
 static float        gokLastFingerY = 0.0f;
 static float        gokAccumX = 0.0f;           /* sub-pixel trackpad accumulator   */
@@ -1811,26 +1814,10 @@ static float gokPinchDistance(void)
 }
 
 /* ---- On-screen control overlay (Java side: HomeworldActivity.java) -------
-   The overlay buttons (F, ESC, Shift, Tab, Z, RMB) call these JNI entries on
-   tap-down/up. We just push the equivalent SDL event so the engine treats it
-   the same as a physical key or mouse-button. */
+   The overlay's buttons (the quick bar and the slide-out command panel) call
+   these JNI entries on tap-down/up. We just push the equivalent SDL event so
+   the engine treats it the same as a physical key or mouse-button. */
 #include <jni.h>
-
-JNIEXPORT void JNICALL
-Java_org_homeworld_gok_HomeworldActivity_nativeInjectSDLKey(
-    JNIEnv *env, jobject obj, jint sdlKey, jboolean down)
-{
-    SDL_Event ev;
-    (void)env; (void)obj;
-    SDL_zero(ev);
-    ev.type              = down ? SDL_KEYDOWN : SDL_KEYUP;
-    ev.key.state         = down ? SDL_PRESSED : SDL_RELEASED;
-    ev.key.repeat        = 0;
-    ev.key.keysym.sym    = (SDL_Keycode)sdlKey;
-    ev.key.keysym.scancode = SDL_GetScancodeFromKey((SDL_Keycode)sdlKey);
-    ev.key.keysym.mod    = 0;
-    SDL_PushEvent(&ev);
-}
 
 JNIEXPORT void JNICALL
 Java_org_homeworld_gok_HomeworldActivity_nativeInjectSDLMouseButton(
@@ -1850,20 +1837,19 @@ Java_org_homeworld_gok_HomeworldActivity_nativeInjectSDLMouseButton(
     SDL_PushEvent(&ev);
 }
 
-/* "M" overlay button: bring up Homeworld's movement disk for the current
-   selection (same path the keyboard "Move" command uses). Forces the input
-   state idle first because mrMoveShips bails out while a select/camera hold
-   is active. No-op if nothing is selected. */
+/* "Move" overlay button: bring up Homeworld's movement disk for the current
+   selection (same path the keyboard "Move" command uses). Only flags the
+   request here -- mrMoveShips walks the selection and the region state, so it
+   has to run on the game thread; gokAtkPerFrame picks the flag up on the next
+   frame. */
 JNIEXPORT void JNICALL
 Java_org_homeworld_gok_HomeworldActivity_nativeMoveShips(JNIEnv *env, jobject obj)
 {
     (void)env; (void)obj;
-    mrHoldLeft  = mrNULL;
-    mrHoldRight = mrNULL;
-    mrMoveShips(NULL, NULL);
+    gokMoveRequest = TRUE;
 }
 
-/* "ATK" overlay button: force-attack at the current cursor — what Homeworld
+/* "Atk" overlay button: force-attack at the current cursor — what Homeworld
    does for Ctrl+Shift+left-click on an enemy (mainrgn.c:3471). Pushes the
    sequence as SDL events so the engine's normal HandleEvent processes them on
    the game thread (calling mouseLClick directly from the JNI/UI thread is a
@@ -1917,6 +1903,44 @@ Java_org_homeworld_gok_HomeworldActivity_nativeSetAtkMode(
     gokAtkMode = on ? TRUE : FALSE;
 }
 
+/* Inject a key identified by its SDL SCANCODE. The engine's command table
+   (src/Game/KeyBindings.c) is written directly in terms of SDL scancodes
+   (src/Game/Key.h), so the overlay's non-ASCII commands -- HOME (mothership),
+   CAPSLOCK (tactical overlay), [ / ] (cycle tactics), ` (cancel orders) --
+   are pushed as scancodes instead of going through a keycode->scancode lookup
+   that depends on the host keyboard layout. */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeInjectSDLScancode(
+    JNIEnv *env, jobject obj, jint scancode, jboolean down)
+{
+    (void)env; (void)obj;
+    gokPushKey((SDL_Scancode)scancode,
+               SDL_GetKeyFromScancode((SDL_Scancode)scancode),
+               down ? 1 : 0);
+}
+
+/* Inject MODIFIER+key as one command -- CTRL+digit to assign a hot-key group
+   (mainrgn.c:1726), SHIFT+` to clear the selection. The key is dispatched by
+   the region pass LATER in the frame that consumed the event, and that pass
+   reads keyIsHit(CONTROLKEY)/keyIsHit(SHIFTKEY) live -- so releasing the
+   modifier right behind the key (as a plain event burst would) loses it, and
+   e.g. a group assign degrades into a group *select*. Hold the modifier and
+   release it a few frames later instead, the same deferred-release trick the
+   band-attack uses. */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeInjectModifiedKey(
+    JNIEnv *env, jobject obj, jint modScancode, jint scancode)
+{
+    SDL_Scancode mod = (SDL_Scancode)modScancode;
+    SDL_Scancode sc  = (SDL_Scancode)scancode;
+    (void)env; (void)obj;
+    gokPushKey(mod, SDL_GetKeyFromScancode(mod), 1);
+    gokPushKey(sc,  SDL_GetKeyFromScancode(sc),  1);
+    gokPushKey(sc,  SDL_GetKeyFromScancode(sc),  0);
+    gokModHeld         = mod;
+    gokModReleaseDelay = 6;
+}
+
 /* True when NOT in live gameplay (no mission running, or a front-end menu is
    layered on top). Polled by the Java overlay so the on-screen control buttons
    are shown only in-game and hidden in menus (where they just clutter/overlap
@@ -1930,7 +1954,9 @@ Java_org_homeworld_gok_HomeworldActivity_nativeIsInMenu(JNIEnv *env, jobject obj
 
 /* Called every frame from render.c rndFlush(). After a band-attack drag the
    engine needs a couple of frames with CTRL still held so its RPE_ReleaseLeft
-   dispatch sees the modifier and takes the CTRL-bandbox attack branch. */
+   dispatch sees the modifier and takes the CTRL-bandbox attack branch. Same
+   for an overlay MODIFIER+key command (nativeInjectModifiedKey), and it is
+   where the deferred "Move" request is turned into a movement disk. */
 void gokAtkPerFrame(void)
 {
     if (gokAtkReleaseDelay > 0)
@@ -1941,6 +1967,29 @@ void gokAtkPerFrame(void)
             keyPressUp(CONTROLKEY);
             gokAtkBandHeld = FALSE;
         }
+    }
+    if (gokModReleaseDelay > 0)
+    {
+        gokModReleaseDelay--;
+        if (gokModReleaseDelay == 0)
+        {
+            /* Leave CTRL alone if a band-attack drag is holding it: that path
+               releases it itself once the engine has seen the drag out. */
+            if (!(gokModHeld == SDL_SCANCODE_LCTRL && gokAtkBandHeld))
+            {
+                keyPressUp(gokModHeld);
+            }
+            gokModHeld = SDL_SCANCODE_UNKNOWN;
+        }
+    }
+    if (gokMoveRequest)
+    {
+        /* Forces the input state idle first because mrMoveShips bails out
+           while a select/camera hold is active. No-op if nothing is selected. */
+        gokMoveRequest = FALSE;
+        mrHoldLeft  = mrNULL;
+        mrHoldRight = mrNULL;
+        mrMoveShips(NULL, NULL);
     }
 }
 
