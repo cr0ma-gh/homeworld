@@ -121,6 +121,12 @@ void ccLockOnTargetNow(CameraCommand *cameracommand);
 // Touch pan: slide the viewpoint across space by a screen-pixel delta (3-finger
 // drag on Android). Keeps angle/declination/distance; see CameraCommand.c.
 void gokCameraPanScreen(real32 dxPixels, real32 dyPixels);
+// Touch pinch-zoom: scale the camera distance continuously, instead of the
+// once-per-frame fixed step the mouse-wheel route is limited to.
+void gokCameraZoomPinch(real32 factor);
+// Touch orbit applied directly to the camera (used by the post-release glide,
+// where the held right mouse button camMouseX/Y depends on is already gone).
+void gokCameraOrbitDelta(real32 camDX, real32 camDY);
 
 void ccSetModeFlag(CameraCommand *cameracommand,udword ccModeFlag);     // use CCMODE_whatever flags
 void ccClearModeFlag(CameraCommand *cameracommand,udword ccModeFlag);   // use CCMODE_whatever flags

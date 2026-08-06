@@ -720,6 +720,8 @@ public class HomeworldActivity extends SDLActivity {
             "GESTURES\n"
           + "  1 finger      move the cursor (trackpad); drag = band-select\n"
           + "  2 fingers     drag = orbit the camera, pinch = zoom\n"
+          + "                switch between the two without lifting; a quick\n"
+          + "                flick lets the view coast to a stop\n"
           + "  3 fingers     drag = pan across space\n"
           + "  triple-tap    focus the camera on the selection\n\n"
           + "QUICK BAR\n"

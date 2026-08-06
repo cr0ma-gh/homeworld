@@ -23,7 +23,7 @@ screen. The same reference is available in-game: open the command panel with
 | Gesture | Action |
 | --- | --- |
 | One finger | Moves the cursor like a trackpad; a drag band-selects |
-| Two fingers | Drag orbits the camera, pinch zooms |
+| Two fingers | Drag orbits the camera, pinch zooms. You can switch between the two without lifting your fingers, and a quick flick lets the view coast to a stop |
 | Three fingers | Drag pans the viewpoint across space |
 | Triple-tap | Focuses the camera on the current selection |
 

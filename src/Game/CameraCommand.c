@@ -797,6 +797,80 @@ void gokCameraPanScreen(real32 dxPixels, real32 dyPixels)
 }
 
 /*-----------------------------------------------------------------------------
+    Name        : gokCameraZoomPinch
+    Description : Touch pinch-zoom, applied continuously.
+                  The mouse-wheel route the pinch used to borrow (RPE_WheelUp ->
+                  wheel_up -> cameraControl) latches a BOOLEAN that is consumed
+                  once per frame, so however many wheel clicks a fast pinch
+                  synthesises, at most one fixed-size zoom step lands and the
+                  rest are dropped on the floor. That makes the zoom move in
+                  chunks and ignore how far the fingers actually travelled.
+                  Scaling the user camera's distance by the ratio the fingers
+                  changed instead makes the zoom track the pinch 1:1.
+    Inputs      : factor - distance multiplier (>1 pulls the camera out)
+    Outputs     : scales universe.mainCameraCommand's user camera distance
+    Return      : void
+----------------------------------------------------------------------------*/
+void gokCameraZoomPinch(real32 factor)
+{
+    CameraCommand *cc = &universe.mainCameraCommand;
+    CameraStackEntry *entry;
+
+    if (factor <= 0.0f)
+    {
+        return;
+    }
+    if (cc->ccMode & CCMODE_LOCK_OUT_USER_INPUT)
+    {
+        return;
+    }
+    entry = cc->currentCameraStack;
+    if (entry == NULL)
+    {
+        return;
+    }
+
+    /* Same camera and the same limit-enforcing call the wheel path uses, so the
+       zoom stops at the engine's near/far bounds exactly as it always has. */
+    cameraZoom(&entry->remembercam, factor, TRUE);
+    cc->UserControlled |= CAM_USER_ZOOMED;
+    cc->zoomInCloseAsPossible = FALSE;
+}
+
+/*-----------------------------------------------------------------------------
+    Name        : gokCameraOrbitDelta
+    Description : Rotate the user camera by what cameraControl would apply for
+                  the given camMouseX/camMouseY. Live two-finger orbiting still
+                  goes through camMouseX/Y (RMB held), but those only reach the
+                  camera while the button is down -- so the glide that carries
+                  on after the fingers leave the glass needs this direct route.
+                  Uses the same constants, so the glide continues at exactly the
+                  speed the drag ended at.
+    Inputs      : camDX,camDY - in camMouseX/camMouseY units
+    Outputs     : rotates universe.mainCameraCommand's user camera
+    Return      : void
+----------------------------------------------------------------------------*/
+void gokCameraOrbitDelta(real32 camDX, real32 camDY)
+{
+    CameraCommand *cc = &universe.mainCameraCommand;
+    CameraStackEntry *entry;
+
+    if (cc->ccMode & CCMODE_LOCK_OUT_USER_INPUT)
+    {
+        return;
+    }
+    entry = cc->currentCameraStack;
+    if (entry == NULL)
+    {
+        return;
+    }
+
+    cameraRotDeclination(&entry->remembercam, CAMERA_DECLINATION_ROT * camDY * CAMERA_MOUSE_SENS);
+    cameraRotAngle(&entry->remembercam,       CAMERA_ANGLE_ROT       * camDX * CAMERA_MOUSE_SENS);
+    cc->UserControlled |= CAM_USER_MOVED;
+}
+
+/*-----------------------------------------------------------------------------
     Name        : GetDistanceAngleDeclination
     Description : Sets the distance, angle and declination given the distvec
                   vector which is a vector pointing from the lookatpoint to

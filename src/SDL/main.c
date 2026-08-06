@@ -1751,10 +1751,25 @@ static float        gokAccumY = 0.0f;
 static sdword       gokCursorAtDownX = 0;       /* cursor pos when finger landed   */
 static sdword       gokCursorAtDownY = 0;       /* (band-select anchor in-game)    */
 static int          gokGestureMode = 0;   /* 0 = undecided, 1 = orbit, 2 = zoom */
-static float        gokStartDist = 0.0f;
-static float        gokStartCenX = 0.0f;
-static float        gokStartCenY = 0.0f;
-static float        gokZoomStep = 0.0f;
+static float        gokStartDist = 0.0f;  /* anchor the mode is judged from; re-armed */
+static float        gokStartCenX = 0.0f;  /* whenever the gesture hands over to the   */
+static float        gokStartCenY = 0.0f;  /* other mode                               */
+/* Two-finger orbit feel. The camera takes integer camMouseX/Y, so the fractional
+   part of every event is carried in an accumulator instead of being truncated
+   away (which used to swallow slow drags whole), and the drag speed is tracked
+   so letting go hands the motion over to a short glide. */
+#define GOK_ORBIT_GAIN      0.60f   /* finger px -> camera delta                     */
+#define GOK_GLIDE_STALE_MS  90      /* gap that counts as "the drag stopped"         */
+#define GOK_GLIDE_MIN       0.35f   /* camMouse units/frame below which we don't glide */
+#define GOK_GLIDE_DECAY     0.92f   /* per frame; ~0.7s of coast from a hard flick   */
+#define GOK_GLIDE_MS_FRAME  16.7f   /* px/ms -> px/frame                             */
+static float        gokOrbitAccumX = 0.0f;  /* sub-pixel carry for camMouseX/Y       */
+static float        gokOrbitAccumY = 0.0f;
+static float        gokOrbitVelX = 0.0f;    /* smoothed drag speed, centroid px/ms   */
+static float        gokOrbitVelY = 0.0f;
+static Uint32       gokOrbitLastMs = 0;
+static float        gokGlideX = 0.0f;       /* live glide, camMouse units per frame  */
+static float        gokGlideY = 0.0f;
 static float        gokPinchPrevDist = 0.0f;
 static float        gokCentroidPrevX = 0.0f;
 static float        gokCentroidPrevY = 0.0f;
@@ -1772,6 +1787,10 @@ static float        gokLastTapY = 0.0f;
 /* Translate the viewpoint across space by a screen-pixel delta (Game side,
    src/Game/CameraCommand.c). real32 == float. */
 extern void gokCameraPanScreen(float dxPixels, float dyPixels);
+/* Pinch-zoom the camera distance continuously, and rotate it directly (used by
+   the post-release glide). Both in src/Game/CameraCommand.c. */
+extern void gokCameraZoomPinch(float factor);
+extern void gokCameraOrbitDelta(float camDX, float camDY);
 /* Focus the camera on the current ship selection (triple-tap; src/SDL/mainrgn.c). */
 extern void gokCameraFocusSelection(void);
 
@@ -1982,6 +2001,24 @@ void gokAtkPerFrame(void)
             gokModHeld = SDL_SCANCODE_UNKNOWN;
         }
     }
+    if (gokGlideX != 0.0f || gokGlideY != 0.0f)
+    {
+        /* Coast the two-finger orbit after the fingers are gone. camMouseX/Y
+           can't carry this -- Camera.c only reads them while the right mouse
+           button is held, and it was released with the gesture -- so the
+           rotation goes straight to the camera at the same scale. */
+        if (GOK_IN_GAMEPLAY())
+        {
+            gokCameraOrbitDelta(gokGlideX, gokGlideY);
+        }
+        gokGlideX *= GOK_GLIDE_DECAY;
+        gokGlideY *= GOK_GLIDE_DECAY;
+        if (SDL_sqrtf(gokGlideX * gokGlideX + gokGlideY * gokGlideY) < GOK_GLIDE_MIN)
+        {
+            gokGlideX = 0.0f;
+            gokGlideY = 0.0f;
+        }
+    }
     if (gokMoveRequest)
     {
         /* Forces the input state idle first because mrMoveShips bails out
@@ -2018,6 +2055,8 @@ void HandleEvent(SDL_Event const* pEvent) {
     {
 #ifdef __ANDROID__
         case SDL_FINGERDOWN:
+            gokGlideX = 0.0f;                /* touching the glass stops a glide dead */
+            gokGlideY = 0.0f;
             if (gokTouchCount < 2)
             {
                 gokFingerId[gokTouchCount] = pEvent->tfinger.fingerId;
@@ -2072,13 +2111,17 @@ void HandleEvent(SDL_Event const* pEvent) {
                 keyPressDown(RMOUSE_BUTTON);     /* enter camera orbit/zoom mode     */
                 gokTouchCamera = TRUE;
                 gokGestureMode = 0;
-                gokZoomStep = 0.0f;
                 gokPinchPrevDist = gokPinchDistance();
                 gokCentroidPrevX = (gokFingerX[0] + gokFingerX[1]) * 0.5f * (float)MAIN_WindowWidth;
                 gokCentroidPrevY = (gokFingerY[0] + gokFingerY[1]) * 0.5f * (float)MAIN_WindowHeight;
                 gokStartDist = gokPinchPrevDist;
                 gokStartCenX = gokCentroidPrevX;
                 gokStartCenY = gokCentroidPrevY;
+                gokOrbitAccumX = 0.0f;
+                gokOrbitAccumY = 0.0f;
+                gokOrbitVelX   = 0.0f;
+                gokOrbitVelY   = 0.0f;
+                gokOrbitLastMs = SDL_GetTicks();
             }
             if (gokTouchCount == 3 && !mouseDisabled && gameIsRunning)
             {
@@ -2228,45 +2271,123 @@ void HandleEvent(SDL_Event const* pEvent) {
             }
             if (gokTouchCamera && gokTouchCount == 2 && !mouseDisabled)
             {
-                float dist    = gokPinchDistance();
-                float dDist   = dist - gokPinchPrevDist;
-                float cenX    = (gokFingerX[0] + gokFingerX[1]) * 0.5f * (float)MAIN_WindowWidth;
-                float cenY    = (gokFingerY[0] + gokFingerY[1]) * 0.5f * (float)MAIN_WindowHeight;
-                float panMove = SDL_sqrtf((cenX - gokCentroidPrevX) * (cenX - gokCentroidPrevX) +
-                                          (cenY - gokCentroidPrevY) * (cenY - gokCentroidPrevY));
-                float commit = 0.015f * (float)MAIN_WindowWidth;  /* accumulated px to decide   */
-                float zstep  = 0.025f * (float)MAIN_WindowWidth;  /* smaller = smoother zoom    */
-                float orbit  = 0.60f;                             /* finger px -> camera delta  */
+                float dist   = gokPinchDistance();
+                float cenX   = (gokFingerX[0] + gokFingerX[1]) * 0.5f * (float)MAIN_WindowWidth;
+                float cenY   = (gokFingerY[0] + gokFingerY[1]) * 0.5f * (float)MAIN_WindowHeight;
+                float commit = 0.015f * (float)MAIN_WindowWidth;  /* net px before a mode commits */
                 float panX   = cenX - gokCentroidPrevX;
                 float panY   = cenY - gokCentroidPrevY;
 
-                /* Classify by the NET change from the gesture start: a parallel two-finger
+                /* Classify by the NET change from the gesture ANCHOR: a parallel two-finger
                    drag barely changes the finger spacing but moves the centroid, while a
                    pinch barely moves the centroid but changes spacing. (Per-event sums were
                    fooled because each touch event moves only ONE finger, which by itself
-                   alters the apparent spacing even during a pure drag.) */
-                (void)panMove;
-                if (gokGestureMode == 0)
+                   alters the apparent spacing even during a pure drag.)
+
+                   The anchor is re-armed whenever the mode is decided, so a gesture is no
+                   longer locked into whatever it started as: keep the fingers down, start
+                   pinching mid-orbit, and once the spacing has clearly outrun the centroid
+                   the gesture hands over to zoom (and back). Re-deciding needs the loser to
+                   beat the winner by a margin, so the live mode doesn't flicker on noise. */
                 {
-                    float distFromStart = SDL_fabsf(dist - gokStartDist);
-                    float panFromStart  = SDL_sqrtf((cenX - gokStartCenX) * (cenX - gokStartCenX) +
-                                                    (cenY - gokStartCenY) * (cenY - gokStartCenY));
-                    if (distFromStart > commit || panFromStart > commit)
-                        gokGestureMode = (distFromStart > panFromStart) ? 2 : 1;
+                    float distFromAnchor = SDL_fabsf(dist - gokStartDist);
+                    float panFromAnchor  = SDL_sqrtf((cenX - gokStartCenX) * (cenX - gokStartCenX) +
+                                                     (cenY - gokStartCenY) * (cenY - gokStartCenY));
+                    int   want = gokGestureMode;
+
+                    if (gokGestureMode == 0)
+                    {
+                        if (distFromAnchor > commit || panFromAnchor > commit)
+                            want = (distFromAnchor > panFromAnchor) ? 2 : 1;
+                    }
+                    else if (gokGestureMode == 1 && distFromAnchor > commit &&
+                             distFromAnchor > panFromAnchor * 2.0f)
+                    {
+                        want = 2;                          /* orbit -> zoom  */
+                    }
+                    else if (gokGestureMode == 2 && panFromAnchor > commit &&
+                             panFromAnchor > distFromAnchor * 2.0f)
+                    {
+                        want = 1;                          /* zoom -> orbit  */
+                    }
+
+                    if (want != gokGestureMode)
+                    {
+                        gokGestureMode = want;
+                        gokStartDist   = dist;             /* re-arm the anchor so the next */
+                        gokStartCenX   = cenX;             /* hand-over is judged from here */
+                        gokStartCenY   = cenY;
+                        gokOrbitAccumX = 0.0f;
+                        gokOrbitAccumY = 0.0f;
+                        gokOrbitVelX   = 0.0f;
+                        gokOrbitVelY   = 0.0f;
+                    }
+                    else if (distFromAnchor > commit * 4.0f || panFromAnchor > commit * 4.0f)
+                    {
+                        /* Slide the anchor along a long gesture. Left where it was, the
+                           winning measure would run away with the gesture -- after a
+                           500px orbit drag, handing over to zoom would need 1000px of
+                           pinch -- so both are judged over the last stretch only. The
+                           mode and the drag-speed tracking are untouched: this is a
+                           measuring reset, not a gesture restart. */
+                        gokStartDist = dist;
+                        gokStartCenX = cenX;
+                        gokStartCenY = cenY;
+                    }
                 }
 
                 if (gokGestureMode == 1)
                 {
-                    /* Orbit: feed the per-event finger delta straight into the camera
-                       (RMB held -> Camera.c consumes camMouseX/Y). Smooth + continuous. */
-                    camMouseX -= (sdword)(panX * orbit);
-                    camMouseY -= (sdword)(panY * orbit);
+                    /* Orbit: feed the finger delta into the camera (RMB held -> Camera.c
+                       consumes camMouseX/Y). camMouse* are integers, and the centroid moves
+                       about HALF a finger delta per event, so truncating each event on its
+                       own threw away most of a slow drag -- below ~2px of finger travel per
+                       event the camera did not move at all. Accumulate in float and spend
+                       only the whole part, keeping the remainder for the next event. */
+                    gokOrbitAccumX -= panX * GOK_ORBIT_GAIN;
+                    gokOrbitAccumY -= panY * GOK_ORBIT_GAIN;
+                    {
+                        sdword stepX = (sdword)gokOrbitAccumX;
+                        sdword stepY = (sdword)gokOrbitAccumY;
+                        gokOrbitAccumX -= (float)stepX;
+                        gokOrbitAccumY -= (float)stepY;
+                        camMouseX += stepX;
+                        camMouseY += stepY;
+                    }
+
+                    /* Track the drag speed (px/ms, smoothed) so releasing the fingers can
+                       hand the motion over to a glide instead of stopping dead. */
+                    {
+                        Uint32 nowMs = SDL_GetTicks();
+                        Uint32 dtMs  = nowMs - gokOrbitLastMs;
+                        if (dtMs > 0 && dtMs <= GOK_GLIDE_STALE_MS)
+                        {
+                            float a = 0.35f;               /* EMA weight of the new sample */
+                            gokOrbitVelX = gokOrbitVelX * (1.0f - a) + (panX / (float)dtMs) * a;
+                            gokOrbitVelY = gokOrbitVelY * (1.0f - a) + (panY / (float)dtMs) * a;
+                        }
+                        else if (dtMs > GOK_GLIDE_STALE_MS)
+                        {
+                            gokOrbitVelX = 0.0f;           /* the drag paused: no glide    */
+                            gokOrbitVelY = 0.0f;
+                        }
+                        gokOrbitLastMs = nowMs;
+                    }
                 }
                 else if (gokGestureMode == 2)
                 {
-                    gokZoomStep += dDist;
-                    while (gokZoomStep >  zstep) { keyPressDown(FLYWHEEL_UP);   gokZoomStep -= zstep; }
-                    while (gokZoomStep < -zstep) { keyPressDown(FLYWHEEL_DOWN); gokZoomStep += zstep; }
+                    /* Zoom by the RATIO the fingers changed, straight into the camera
+                       distance. The old route synthesised mouse-wheel clicks, but the
+                       engine latches those in a boolean it consumes once per frame
+                       (Camera.c: wheel_up/wheel_down), so a fast pinch spent most of its
+                       clicks on nothing and the zoom advanced in fixed chunks. */
+                    if (dist > 1.0f && gokPinchPrevDist > 1.0f)
+                    {
+                        float ratio = gokPinchPrevDist / dist;   /* fingers apart -> zoom in */
+                        if (ratio < 0.5f) ratio = 0.5f;          /* clamp a bad sample       */
+                        if (ratio > 2.0f) ratio = 2.0f;
+                        gokCameraZoomPinch(ratio);
+                    }
                 }
 
                 gokPinchPrevDist = dist;
@@ -2312,6 +2433,11 @@ void HandleEvent(SDL_Event const* pEvent) {
                         gokStartCenX     = gokCentroidPrevX;
                         gokStartCenY     = gokCentroidPrevY;
                         gokGestureMode   = 0;
+                        gokOrbitAccumX   = 0.0f;
+                        gokOrbitAccumY   = 0.0f;
+                        gokOrbitVelX     = 0.0f;
+                        gokOrbitVelY     = 0.0f;
+                        gokOrbitLastMs   = SDL_GetTicks();
                     }
                 }
             }
@@ -2327,6 +2453,23 @@ void HandleEvent(SDL_Event const* pEvent) {
             }
             if (gokTouchCount < 2 && gokTouchCamera)
             {
+                /* Fingers leaving the glass at speed hand the orbit over to a
+                   glide that decays over the next few frames, so the view coasts
+                   to a stop instead of freezing the instant contact breaks. Only
+                   for a drag that was still moving when it ended: a deliberate
+                   slow drag, or one that paused before lifting, stops where the
+                   player put it (gokOrbitVel* is zeroed after a stale gap). */
+                if (gokGestureMode == 1 && GOK_IN_GAMEPLAY() &&
+                    (SDL_GetTicks() - gokOrbitLastMs) <= GOK_GLIDE_STALE_MS)
+                {
+                    float gx = -gokOrbitVelX * GOK_GLIDE_MS_FRAME * GOK_ORBIT_GAIN;
+                    float gy = -gokOrbitVelY * GOK_GLIDE_MS_FRAME * GOK_ORBIT_GAIN;
+                    if (SDL_sqrtf(gx * gx + gy * gy) > GOK_GLIDE_MIN)
+                    {
+                        gokGlideX = gx;
+                        gokGlideY = gy;
+                    }
+                }
                 keyPressUp(RMOUSE_BUTTON);
                 gokTouchCamera = FALSE;
                 gokGestureMode = 0;
