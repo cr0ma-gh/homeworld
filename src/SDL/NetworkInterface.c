@@ -12,6 +12,7 @@
 #include <unistd.h>
 #endif
 #include "NetworkInterface.h"
+#include "TitanInterfaceC.h"   /* titanReceivedLanBroadcastCB prototype */
 
 #ifdef HW_ENABLE_NETWORK
 

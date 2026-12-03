@@ -60,6 +60,13 @@ public class HomeworldActivity extends SDLActivity {
     private boolean atkMode = false;
     private Button  atkBtn  = null;
 
+    /* Keys / mouse buttons the overlay currently holds down, so they can all be
+       released if the overlay is hidden (or the activity paused) mid-press and
+       the button never gets its ACTION_UP -- otherwise the engine would see
+       e.g. Shift or LMB held forever. Encoded as key code, or ~button for mouse
+       buttons. Main thread only. */
+    private final java.util.HashSet<Integer> heldInputs = new java.util.HashSet<Integer>();
+
     /* Whole-overlay show/hide: the small chevron button toggles the visibility
        of the two-row button bar so the user can reclaim the bottom of the
        screen during gameplay. */
@@ -100,13 +107,14 @@ public class HomeworldActivity extends SDLActivity {
         Window w = getWindow();
         if (w != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                /* Android 11+: LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS = 3.
+                /* Android 11+: LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS.
                    ALWAYS lets the window extend into the cutout area on EVERY
                    edge -- which we need because in landscape the camera hole-
                    punch sits on a "long edge" of the landscape view (so
                    SHORT_EDGES would leave a black bar there). */
                 WindowManager.LayoutParams lp = w.getAttributes();
-                lp.layoutInDisplayCutoutMode = 3;
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
                 w.setAttributes(lp);
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 /* Android 9-10: only SHORT_EDGES exists -- best-effort. */
@@ -144,6 +152,11 @@ public class HomeworldActivity extends SDLActivity {
             startOverlayMenuPoll();
         }
 
+        /* The native side (and its gokAtkMode) can outlive this Activity
+           instance when it's re-created, while our Java toggle starts OFF:
+           resync so the ATK button never shows OFF while band-drags attack. */
+        try { nativeSetAtkMode(atkMode); } catch (Throwable ignored) { }
+
         acquireMulticastLock();
     }
 
@@ -162,6 +175,7 @@ public class HomeworldActivity extends SDLActivity {
                     catch (Throwable t) { inMenu = true; }
                     if (inMenu != lastInMenu) {
                         lastInMenu = inMenu;
+                        if (inMenu) releaseHeldInputs();
                         overlayContainer.setVisibility(inMenu ? View.GONE : View.VISIBLE);
                     }
                 }
@@ -188,6 +202,41 @@ public class HomeworldActivity extends SDLActivity {
         } catch (Exception e) {
             Log.e("GoK", "Failed to acquire MulticastLock", e);
         }
+    }
+
+    /** Press/release a key or mouse button through the overlay, remembering
+     *  what is held so it can be force-released later. */
+    private void injectInput(int code, boolean isMouse, boolean down) {
+        Integer tag = isMouse ? ~code : code;
+        if (down) {
+            if (!heldInputs.add(tag)) return;      /* already down */
+        } else {
+            if (!heldInputs.remove(tag)) return;   /* not down: nothing to release */
+        }
+        try {
+            if (isMouse) nativeInjectSDLMouseButton(code, down);
+            else         nativeInjectSDLKey(code, down);
+        } catch (Throwable t) {
+            Log.e("GoK", "input inject failed", t);
+        }
+    }
+
+    /** Release everything the overlay is holding down. */
+    private void releaseHeldInputs() {
+        if (heldInputs.isEmpty()) return;
+        Integer[] held = heldInputs.toArray(new Integer[0]);
+        for (Integer tag : held) {
+            int t = tag;
+            if (t < 0) injectInput(~t, true, false);
+            else       injectInput(t, false, false);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        /* A button held while the app is backgrounded never gets its ACTION_UP. */
+        releaseHeldInputs();
+        super.onPause();
     }
 
     @Override
@@ -276,6 +325,7 @@ public class HomeworldActivity extends SDLActivity {
         overlayToggleBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 overlayVisible = !overlayVisible;
+                if (!overlayVisible) releaseHeldInputs();
                 overlayStack.setVisibility(overlayVisible ? View.VISIBLE : View.GONE);
                 overlayToggleBtn.setText(overlayVisible ? "‹" : "›");
             }
@@ -350,12 +400,10 @@ public class HomeworldActivity extends SDLActivity {
             public boolean onTouch(View v, MotionEvent ev) {
                 int a = ev.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
-                    if (isMouse) nativeInjectSDLMouseButton(code, true);
-                    else         nativeInjectSDLKey(code, true);
+                    injectInput(code, isMouse, true);
                     v.setAlpha(1.0f);
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                    if (isMouse) nativeInjectSDLMouseButton(code, false);
-                    else         nativeInjectSDLKey(code, false);
+                    injectInput(code, isMouse, false);
                     v.setAlpha(0.85f);
                 }
                 return true;
@@ -423,13 +471,14 @@ public class HomeworldActivity extends SDLActivity {
                     if (atkMode) {
                         nativeForceAttack();
                     } else {
-                        nativeInjectSDLMouseButton(SDL_BUTTON_LEFT, true);
+                        injectInput(SDL_BUTTON_LEFT, true, true);
                     }
                     v.setAlpha(1.0f);
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                    if (!atkMode) {
-                        nativeInjectSDLMouseButton(SDL_BUTTON_LEFT, false);
-                    }
+                    /* Release whatever this press actually held, even if ATK
+                       was toggled meanwhile (with another finger): deciding by
+                       the current atkMode would leave LMB stuck down. */
+                    injectInput(SDL_BUTTON_LEFT, true, false);
                     v.setAlpha(0.85f);
                 }
                 return true;

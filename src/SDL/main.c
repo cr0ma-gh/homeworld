@@ -1850,6 +1850,64 @@ Java_org_homeworld_gok_HomeworldActivity_nativeInjectSDLMouseButton(
     SDL_PushEvent(&ev);
 }
 
+/* Engine work requested from the Java UI thread is marshalled to the game
+   thread as SDL_USEREVENTs with these codes (outside the CID_* range used by
+   CommandProcess). */
+#define GOK_UEV_MOVE_SHIPS   0x474F4B01
+#define GOK_UEV_SHOW_CURSOR  0x474F4B02
+
+static void gokPushUserEvent(Sint32 code)
+{
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type      = SDL_USEREVENT;
+    ev.user.code = code;
+    SDL_PushEvent(&ev);
+}
+
+/* Runs on the game thread (from HandleEvent). TRUE if the code was ours. */
+static bool32 gokHandleUserEvent(Sint32 code)
+{
+    switch (code)
+    {
+        case GOK_UEV_MOVE_SHIPS:
+            /* Force the input state idle first because mrMoveShips bails out
+               while a select/camera hold is active. */
+            mrHoldLeft  = mrNULL;
+            mrHoldRight = mrNULL;
+            mrMoveShips(NULL, NULL);
+            return TRUE;
+        case GOK_UEV_SHOW_CURSOR:
+            mouseCursorShow();
+            mouseClipToRect(NULL);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* Forget any in-progress touch gesture and release every button/modifier it
+   was holding. Called when the app goes to the background: fingers that are
+   down at that moment may never deliver their FINGERUP, which would otherwise
+   leave gokTouchCount out of sync (breaking every later gesture) and RMB/LMB/
+   CTRL stuck down. */
+static void gokTouchReset(void)
+{
+    if (gokTouchCamera)    keyPressUp(RMOUSE_BUTTON);
+    if (gokFinger0LmbDown || gokMenuPointer) keyPressUp(LMOUSE_BUTTON);
+    if (gokAtkBandHeld)    keyPressUp(CONTROLKEY);
+    gokTouchCount      = 0;
+    gokTouchCamera     = FALSE;
+    gokFinger0LmbDown  = FALSE;
+    gokMenuPointer     = FALSE;
+    gokLongPressFired  = FALSE;
+    gokAtkBandHeld     = FALSE;
+    gokAtkReleaseDelay = 0;
+    gokPanActive       = FALSE;
+    gokGestureMode     = 0;
+    gokTapCount        = 0;
+}
+
 /* "M" overlay button: bring up Homeworld's movement disk for the current
    selection (same path the keyboard "Move" command uses). Forces the input
    state idle first because mrMoveShips bails out while a select/camera hold
@@ -1858,9 +1916,9 @@ JNIEXPORT void JNICALL
 Java_org_homeworld_gok_HomeworldActivity_nativeMoveShips(JNIEnv *env, jobject obj)
 {
     (void)env; (void)obj;
-    mrHoldLeft  = mrNULL;
-    mrHoldRight = mrNULL;
-    mrMoveShips(NULL, NULL);
+    /* Called on the Android UI thread: never touch engine state here (that
+       races the game loop). Queue it; HandleEvent runs it on the game thread. */
+    gokPushUserEvent(GOK_UEV_MOVE_SHIPS);
 }
 
 /* "ATK" overlay button: force-attack at the current cursor — what Homeworld
@@ -1905,8 +1963,7 @@ Java_org_homeworld_gok_HomeworldActivity_nativeForceAttack(JNIEnv *env, jobject 
     gokPushMouseButton(SDL_BUTTON_LEFT, 0);
     gokPushKey(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, 0);
     gokPushKey(SDL_SCANCODE_LCTRL,  SDLK_LCTRL,  0);
-    mouseCursorShow();
-    mouseClipToRect(NULL);
+    gokPushUserEvent(GOK_UEV_SHOW_CURSOR);   /* cursor state is game-thread only */
 }
 
 JNIEXPORT void JNICALL
@@ -2240,6 +2297,17 @@ void HandleEvent(SDL_Event const* pEvent) {
             break;
 
         case SDL_FINGERUP:
+            /* Keep the 2-slot tracking bound to fingers that are still down: if
+               the finger in slot 0 lifts while slot 1's stays, move slot 1 down.
+               Otherwise a later second finger lands in slot 1 while slot 0 still
+               holds the lifted finger's id/position, and every 2-finger
+               orbit/zoom is computed against that stale point. */
+            if (gokTouchCount >= 2 && gokFingerId[0] == pEvent->tfinger.fingerId)
+            {
+                gokFingerId[0] = gokFingerId[1];
+                gokFingerX[0]  = gokFingerX[1];
+                gokFingerY[0]  = gokFingerY[1];
+            }
             if (gokTouchCount > 0) gokTouchCount--;
             if (gokPanActive && gokTouchCount < 3)
             {
@@ -2374,8 +2442,12 @@ void HandleEvent(SDL_Event const* pEvent) {
                 {
                     ActivateMe();
                 }
-            } else return;
+            }
+            return;   /* never fall through into the background/keyboard cases */
         case SDL_APP_WILLENTERBACKGROUND:
+#ifdef __ANDROID__
+            gokTouchReset();   /* drop any half-finished gesture / held buttons */
+#endif
             if (systemActive == TRUE)
             {                                               //we're being deactivated
                 if (utilPlayingIntro)
@@ -2386,7 +2458,8 @@ void HandleEvent(SDL_Event const* pEvent) {
                 {
                     DeactivateMe();
                 }
-            } else return; // per documentation
+            }
+            return;   /* app events carry no key data: don't fall into SDL_KEYUP */
 
         case SDL_KEYUP:                                     //keys up/down
             switch (pEvent->key.keysym.sym)
@@ -2450,6 +2523,12 @@ void HandleEvent(SDL_Event const* pEvent) {
             return;
 
         case SDL_USEREVENT:
+#ifdef __ANDROID__
+            if (gokHandleUserEvent(pEvent->user.code))
+            {
+                return;
+            }
+#endif
             CommandProcess(pEvent->user.code);
             return;
 

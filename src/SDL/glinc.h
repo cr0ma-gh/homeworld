@@ -5,7 +5,13 @@
 
 /* Android: desktop/legacy GL is provided by gl4es (translates GL 1.x/2.x to
    GLES2 at runtime). gl4es exposes real gl* symbols, so we must NOT declare
-   the desktop extern function pointers used on other platforms. */
+   the desktop extern function pointers used on other platforms. Ask glext.h
+   for their prototypes: without them glBindBuffer/glBufferData/
+   glGenerateMipmap/... are implicitly declared, which on arm64 leaves the
+   upper half of 64-bit arguments (e.g. GLsizeiptr) undefined. */
+#ifndef GL_GLEXT_PROTOTYPES
+#define GL_GLEXT_PROTOTYPES 1
+#endif
 #include <GL/gl.h>
 #include <GL/glext.h>
 
