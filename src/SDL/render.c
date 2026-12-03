@@ -4709,8 +4709,8 @@ void rndFlush(void)
        build regardless of which path produced the frame. */
     mouseDraw();
     {
-        extern void gokAtkPerFrame(void);
-        gokAtkPerFrame();   /* defers CTRL+SHIFT release after a band-attack drag */
+        extern void gokTouchPerFrame(void);
+        gokTouchPerFrame();   /* touch: delayed releases, long-press, HUD snapshot */
     }
 #endif
     glFlush();
