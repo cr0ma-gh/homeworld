@@ -5573,8 +5573,8 @@ void mrRegionDraw(regionhandle reg)
     rndMainViewRender(mrCamera);
 #ifdef __ANDROID__
     {
-        extern bool32 gokFxSceneRendered;   /* gok_fx.c: a fresh 3D frame to post-process */
-        gokFxSceneRendered = TRUE;
+        extern void gokFxAfterScene(void);   /* gok_fx.c: shadows + AO, before the 2D overlays */
+        gokFxAfterScene();
     }
 #endif
 

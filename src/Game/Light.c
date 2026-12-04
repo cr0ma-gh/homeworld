@@ -176,6 +176,12 @@ void lightPositionSet(void)
     {
         glLightfv(GL_LIGHT0, GL_POSITION, (GLfloat*)(&currentLight->position));
         shSetLightPosition(0, (real32*)&currentLight->position, m);
+#ifdef __ANDROID__
+        {
+            extern void gokFxSetLight(const float *pos, const float *m);  /* gok_fx.c */
+            gokFxSetLight((const float *)&currentLight->position, m);
+        }
+#endif
     }
     if (lightNumLights == 2)
     {

@@ -129,8 +129,8 @@ public class HomeworldActivity extends SDLActivity {
     private boolean hintShown = false;
     private boolean cursorOnly = false;      /* finger moves the cursor only (saved) */
     private boolean lmbHeld = false;
-    /* Post-processing: 0 classic, 1 remastered, 2 remastered + bloom (saved) */
-    private int fxLevel = 2;
+    /* Graphics: 0 classic, 1 remastered, 2 + bloom, 3 + shadows (saved) */
+    private int fxLevel = 3;
     /* HUD fades out after a few idle seconds; any touch brings it back (saved) */
     private static final long HUD_IDLE_MS = 5000;
     private boolean hudAutoHide = true;
@@ -206,7 +206,7 @@ public class HomeworldActivity extends SDLActivity {
         /* The native modes can outlive a re-created Activity: resync them. */
         try { nativeSetTapMode(tapMode); } catch (Throwable ignored) { }
         try { nativeSetCursorOnly(cursorOnly); } catch (Throwable ignored) { }
-        fxLevel = getSharedPreferences("hud", MODE_PRIVATE).getInt("fxLevel", 2);
+        fxLevel = getSharedPreferences("hud", MODE_PRIVATE).getInt("fxLevel", 3);
         hudAutoHide = getSharedPreferences("hud", MODE_PRIVATE).getBoolean("autoHide", true);
         scheduleHudHide();
         try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
@@ -549,13 +549,14 @@ public class HomeworldActivity extends SDLActivity {
     /** Long press on the emblem: graphics level and the gesture help. */
     private void showOptions(View anchor) {
         PopupMenu menu = new PopupMenu(this, anchor);
-        String[] names = { "Graphics: classic", "Graphics: remastered", "Graphics: remastered + bloom" };
-        for (int i = 0; i < 3; i++) {
+        String[] names = { "Graphics: classic", "Graphics: remastered", "Graphics: remastered + bloom",
+                           "Graphics: ultra (bloom + shadows)" };
+        for (int i = 0; i < names.length; i++) {
             menu.getMenu().add(1, 100 + i, i, names[i]).setCheckable(true).setChecked(fxLevel == i);
         }
         menu.getMenu().setGroupCheckable(1, true, true);
-        menu.getMenu().add(2, 201, 3, "Auto-hide HUD").setCheckable(true).setChecked(hudAutoHide);
-        menu.getMenu().add(2, 200, 4, "Gesture help");
+        menu.getMenu().add(2, 201, 4, "Auto-hide HUD").setCheckable(true).setChecked(hudAutoHide);
+        menu.getMenu().add(2, 200, 5, "Gesture help");
         menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override public boolean onMenuItemClick(android.view.MenuItem item) {
                 int id = item.getItemId();
@@ -565,7 +566,7 @@ public class HomeworldActivity extends SDLActivity {
                     hudAutoHide = !hudAutoHide;
                     getSharedPreferences("hud", MODE_PRIVATE).edit().putBoolean("autoHide", hudAutoHide).apply();
                     revealHud();
-                } else if (id >= 100 && id <= 102) {
+                } else if (id >= 100 && id <= 103) {
                     fxLevel = id - 100;
                     try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
                     getSharedPreferences("hud", MODE_PRIVATE).edit().putInt("fxLevel", fxLevel).apply();

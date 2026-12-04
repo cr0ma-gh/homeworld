@@ -1,23 +1,41 @@
 /*=============================================================================
     Name    : gok_fx.c
-    Purpose : Android "remastered" post-processing.
+    Purpose : Android "remastered" rendering.
 
-    Runs once per frame, right before the cursor is drawn and the buffers are
-    swapped (rndFlush). The finished frame is copied into a texture and drawn
-    back through GLSL shaders:
+    While a game is running, every frame is drawn into an offscreen
+    framebuffer (colour texture + depth texture) instead of the window:
 
-        level 1  colour grade + edge anti-aliasing + vignette + dither
-        level 2  level 1 + bloom (bright pass at 1/4 size, separable blur)
+      gokFxBeginFrame     rndRenderTask, before the frame clear: bind it
+      gokFxCaptureView    rndMainViewRenderFunction: the 3D projection
+      gokFxSetLight       lightPositionSet: the sun, in eye space
+      gokFxAfterScene     mrRegionDraw, right after the 3D view and before
+                          the 2D overlays: ambient occlusion + sun shadows,
+                          multiplied into the scene
+      gokFxApply          rndFlush, before the cursor: bloom, colour grade,
+                          anti-aliasing, vignette -> the window
+
+    Levels: 0 classic (no redirection at all)
+            1 remastered  colour grade, anti-aliasing, vignette, dither
+            2 + bloom
+            3 + shadows   screen-space ambient occlusion and contact shadows
+                          cast along the sun direction (needs depth textures;
+                          without them level 3 behaves as level 2)
+
+    Because the frame lives in our own framebuffer, screens that redraw only
+    the regions that changed (Launch Manager, ...) keep working: they draw
+    over the previous, ungraded, contents, and the grade is applied fresh on
+    the way to the window every frame.
 
     The engine renders with legacy GL through gl4es; gl4es also accepts GL 2.0
-    shaders and framebuffer objects, so this file uses those and puts back
-    every piece of state it touches. On any GL failure the effect switches
-    itself off and the game renders as before.
+    shaders and framebuffer objects. Every piece of GL state touched here is
+    put back. On any GL failure everything switches off and the game renders
+    straight to the window as before.
 =============================================================================*/
 
 #ifdef __ANDROID__
 
 #include <jni.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,19 +47,30 @@
 
 #define GOK_FX_LOG(...) SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "GoK fx: " __VA_ARGS__)
 
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+
 extern sdword MAIN_WindowWidthActual, MAIN_WindowHeightActual;
 
-static volatile int gokFxLevel = 2;   /* set by the UI thread */
+static volatile int gokFxLevel = 3;   /* set by the UI thread */
 static bool32 gokFxBroken = FALSE;    /* a GL failure: stay off */
-/* Set by mrRegionDraw when the 3D view was drawn this frame. Full-screen
-   managers (Launch, ...) do not redraw the whole frame: they draw changed
-   regions over the previous one. Post-processing such a frame would grade
-   the already graded image again every frame, so only fresh frames are. */
-bool32 gokFxSceneRendered = FALSE;
+static bool32 gokFxRedirected = FALSE;/* this frame is going into our framebuffer */
+static bool32 gokFxHaveDepthTex = FALSE;
+
+/* captured each frame from the 3D view */
+static GLfloat gokFxProj[16];
+static bool32  gokFxProjValid = FALSE;
+static GLfloat gokFxLightEye[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+static bool32  gokFxWantLight = FALSE, gokFxLightValid = FALSE;
 
 static GLuint gokFxProgBright = 0, gokFxProgBlur = 0, gokFxProgFinal = 0;
-static GLuint gokFxScene = 0, gokFxBloomTex[2] = { 0, 0 }, gokFxFbo[2] = { 0, 0 };
-static int    gokFxW = 0, gokFxH = 0, gokFxBW = 0, gokFxBH = 0;
+static GLuint gokFxProgAO = 0, gokFxProgAOBlur = 0, gokFxProgMul = 0;
+
+static GLuint gokFxSceneFbo = 0, gokFxSceneTex = 0, gokFxDepthTex = 0, gokFxDepthRb = 0;
+static GLuint gokFxBloomTex[2] = { 0, 0 }, gokFxBloomFbo[2] = { 0, 0 };
+static GLuint gokFxAOTex[2] = { 0, 0 }, gokFxAOFbo[2] = { 0, 0 };
+static int    gokFxW = 0, gokFxH = 0, gokFxBW = 0, gokFxBH = 0, gokFxAW = 0, gokFxAH = 0;
 
 /*-----------------------------------------------------------------------------
     Shaders (GLSL 1.20; gl4es translates them for GLES2)
@@ -89,6 +118,117 @@ static const char *gokFxFragBlur =
     "    c += texture2D(uTex, vUv + o2).rgb * 0.0702703;\n"
     "    c += texture2D(uTex, vUv - o2).rgb * 0.0702703;\n"
     "    gl_FragColor = vec4(c, 1.0);\n"
+    "}\n";
+
+/* Ambient occlusion + sun contact shadows from the depth buffer, at half
+   size. View-space positions are rebuilt from depth with the captured
+   projection (uProj = P[0], P[5], P[10], P[14]); normals from neighbouring
+   depths. AO: 8 samples on a rotated spiral, radius proportional to the
+   distance so it looks the same at any zoom. Shadows: march from the
+   surface towards the sun and look for something in front of the ray.
+   Output: r = light factor (1 = untouched). */
+static const char *gokFxFragAO =
+    "#version 120\n"
+    "uniform sampler2D uDepth;\n"
+    "uniform vec4 uProj;\n"
+    "uniform vec4 uLight;\n"          /* eye space; w = 0: direction to the sun */
+    "uniform vec2 uTexel;\n"          /* full-size texel */
+    "uniform float uAspect;\n"
+    "uniform float uRadius;\n"        /* AO radius, fraction of screen height */
+    "uniform float uShadowLen;\n"     /* shadow ray length, in AO radii */
+    "uniform float uShadowOn;\n"
+    "varying vec2 vUv;\n"
+    "vec3 viewPos(vec2 uv) {\n"
+    "    float d = texture2D(uDepth, uv).r;\n"
+    "    float z = -uProj.w / ((d * 2.0 - 1.0) + uProj.z);\n"
+    "    vec2 ndc = uv * 2.0 - 1.0;\n"
+    "    return vec3(ndc.x * -z / uProj.x, ndc.y * -z / uProj.y, z);\n"
+    "}\n"
+    "void main() {\n"
+    "    float d0 = texture2D(uDepth, vUv).r;\n"
+    "    if (d0 >= 0.99999) { gl_FragColor = vec4(1.0); return; }\n"   /* space: nothing to shade */
+    "    vec3 p = viewPos(vUv);\n"
+    "    vec3 pr = viewPos(vUv + vec2(uTexel.x * 2.0, 0.0));\n"
+    "    vec3 pl = viewPos(vUv - vec2(uTexel.x * 2.0, 0.0));\n"
+    "    vec3 pu = viewPos(vUv + vec2(0.0, uTexel.y * 2.0));\n"
+    "    vec3 pd = viewPos(vUv - vec2(0.0, uTexel.y * 2.0));\n"
+    "    vec3 dx = abs(pr.z - p.z) < abs(p.z - pl.z) ? pr - p : p - pl;\n"
+    "    vec3 dy = abs(pu.z - p.z) < abs(p.z - pd.z) ? pu - p : p - pd;\n"
+    "    vec3 n = normalize(cross(dx, dy));\n"
+    "    if (dot(n, -p) < 0.0) n = -n;\n"
+    "    float dist = -p.z;\n"
+    "    float rv = uRadius * 2.0 * dist / uProj.y;\n"   /* AO radius in view units */
+    "    float rot = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;\n"
+    "    float occ = 0.0;\n"
+    "    for (int i = 0; i < 8; i++) {\n"
+    "        float fi = float(i);\n"
+    "        float a = fi * 2.3999632 + rot;\n"
+    "        float r = uRadius * (fi + 1.0) / 8.0;\n"
+    "        vec2 suv = vUv + vec2(cos(a) / uAspect, sin(a)) * r;\n"
+    "        vec3 v = viewPos(suv) - p;\n"
+    "        float l = length(v) + 1e-4;\n"
+    "        float range = 1.0 - smoothstep(rv, rv * 2.0, l);\n"
+    "        occ += max(0.0, dot(n, v) / l - 0.2) * range;\n"
+    "    }\n"
+    "    float ao = clamp(1.0 - occ / 8.0 * 1.6, 0.0, 1.0);\n"
+    "    float shadow = 0.0;\n"
+    "    vec3 L = uLight.w == 0.0 ? normalize(uLight.xyz) : normalize(uLight.xyz - p);\n"
+    "    float ndl = dot(n, L);\n"
+    "    if (uShadowOn > 0.5 && ndl > 0.0) {\n"
+    "        float len = rv * uShadowLen;\n"
+    "        vec3 o = p + n * rv * 0.25;\n"
+    "        for (int k = 1; k <= 12; k++) {\n"
+    "            float t = float(k) / 12.0;\n"
+    "            vec3 q = o + L * len * t * t;\n"              /* denser near the surface */
+    "            if (q.z >= -0.001) break;\n"
+    "            vec2 quv = vec2(uProj.x * q.x / -q.z, uProj.y * q.y / -q.z) * 0.5 + 0.5;\n"
+    "            if (quv.x < 0.0 || quv.x > 1.0 || quv.y < 0.0 || quv.y > 1.0) break;\n"
+    "            float sd = texture2D(uDepth, quv).r;\n"
+    "            if (sd >= 0.99999) continue;\n"
+    "            float sz = viewPos(quv).z;\n"
+    "            float front = sz - q.z;\n"                    /* > 0: surface nearer than the ray */
+    "            float hit = smoothstep(rv * 0.1, rv * 0.4, front) * (1.0 - smoothstep(len * 0.2, len * 0.4, front));\n"
+    "            shadow = max(shadow, hit * (1.0 - t * 0.7));\n"
+    "        }\n"
+    "        shadow *= smoothstep(0.0, 0.25, ndl);\n"
+    "    }\n"
+    "    gl_FragColor = vec4(vec3(ao * (1.0 - 0.6 * shadow)), 1.0);\n"
+    "}\n";
+
+/* Depth-aware blur of the light factor, so shadows don't bleed across
+   silhouettes onto the ship behind. */
+static const char *gokFxFragAOBlur =
+    "#version 120\n"
+    "uniform sampler2D uTex;\n"
+    "uniform sampler2D uDepth;\n"
+    "uniform vec2 uDir;\n"
+    "uniform vec4 uProj;\n"
+    "varying vec2 vUv;\n"
+    "float linz(vec2 uv) {\n"
+    "    float d = texture2D(uDepth, uv).r;\n"
+    "    return uProj.w / ((d * 2.0 - 1.0) + uProj.z);\n"
+    "}\n"
+    "void main() {\n"
+    "    float zc = linz(vUv);\n"
+    "    float sum = 0.0, wsum = 0.0;\n"
+    "    for (int i = -3; i <= 3; i++) {\n"
+    "        vec2 uv = vUv + uDir * float(i);\n"
+    "        float w = exp(-float(i * i) / 6.0);\n"
+    "        w *= max(0.0, 1.0 - abs(linz(uv) - zc) / (abs(zc) * 0.05 + 1e-4));\n"
+    "        sum += texture2D(uTex, uv).r * w;\n"
+    "        wsum += w;\n"
+    "    }\n"
+    "    float f = wsum > 0.0 ? sum / wsum : texture2D(uTex, vUv).r;\n"
+    "    gl_FragColor = vec4(vec3(f), 1.0);\n"
+    "}\n";
+
+/* Multiply the light factor into the scene (blend DST * SRC). */
+static const char *gokFxFragMul =
+    "#version 120\n"
+    "uniform sampler2D uTex;\n"
+    "varying vec2 vUv;\n"
+    "void main() {\n"
+    "    gl_FragColor = vec4(vec3(texture2D(uTex, vUv).r), 1.0);\n"
     "}\n";
 
 /* Edge anti-aliasing (blend along the edge where local contrast is high),
@@ -194,40 +334,110 @@ static GLuint gokFxProgram(const char *frag)
     return p;
 }
 
-static GLuint gokFxTexture(int w, int h)
+static GLuint gokFxTexture(int w, int h, GLenum filter)
 {
     GLuint t = 0;
     glGenTextures(1, &t);
     glBindTexture(GL_TEXTURE_2D, t);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     return t;
 }
 
+static bool32 gokFxColorTarget(GLuint fbo, GLuint tex)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
 static void gokFxFreeTargets(void)
 {
-    if (gokFxScene) glDeleteTextures(1, &gokFxScene);
+    if (gokFxSceneTex)    glDeleteTextures(1, &gokFxSceneTex);
+    if (gokFxDepthTex)    glDeleteTextures(1, &gokFxDepthTex);
+    if (gokFxDepthRb)     glDeleteRenderbuffers(1, &gokFxDepthRb);
+    if (gokFxSceneFbo)    glDeleteFramebuffers(1, &gokFxSceneFbo);
     if (gokFxBloomTex[0]) glDeleteTextures(2, gokFxBloomTex);
-    if (gokFxFbo[0]) glDeleteFramebuffers(2, gokFxFbo);
-    gokFxScene = 0;
-    gokFxBloomTex[0] = gokFxBloomTex[1] = 0;
-    gokFxFbo[0] = gokFxFbo[1] = 0;
+    if (gokFxBloomFbo[0]) glDeleteFramebuffers(2, gokFxBloomFbo);
+    if (gokFxAOTex[0])    glDeleteTextures(2, gokFxAOTex);
+    if (gokFxAOFbo[0])    glDeleteFramebuffers(2, gokFxAOFbo);
+    gokFxSceneTex = gokFxDepthTex = gokFxDepthRb = gokFxSceneFbo = 0;
+    gokFxBloomTex[0] = gokFxBloomTex[1] = gokFxBloomFbo[0] = gokFxBloomFbo[1] = 0;
+    gokFxAOTex[0] = gokFxAOTex[1] = gokFxAOFbo[0] = gokFxAOFbo[1] = 0;
     gokFxW = gokFxH = 0;
+}
+
+/* The scene framebuffer: colour texture + depth texture when the device
+   can render depth into a texture (shadows need it), else a depth
+   renderbuffer. */
+static bool32 gokFxSceneTarget(int w, int h)
+{
+    glGenFramebuffers(1, &gokFxSceneFbo);
+    gokFxSceneTex = gokFxTexture(w, h, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxSceneFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gokFxSceneTex, 0);
+
+    gokFxHaveDepthTex = FALSE;
+    {
+        static const GLenum types[2] = { GL_UNSIGNED_INT, GL_UNSIGNED_SHORT };
+        int i;
+        for (i = 0; i < 2 && !gokFxHaveDepthTex; i++)
+        {
+            glGenTextures(1, &gokFxDepthTex);
+            glBindTexture(GL_TEXTURE_2D, gokFxDepthTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, w, h, 0, GL_DEPTH_COMPONENT, types[i], NULL);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, gokFxDepthTex, 0);
+            while (glGetError() != GL_NO_ERROR) { }
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+            {
+                gokFxHaveDepthTex = TRUE;
+            }
+            else
+            {
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+                glDeleteTextures(1, &gokFxDepthTex);
+                gokFxDepthTex = 0;
+            }
+        }
+    }
+    if (!gokFxHaveDepthTex)
+    {
+        glGenRenderbuffers(1, &gokFxDepthRb);
+        glBindRenderbuffer(GL_RENDERBUFFER, gokFxDepthRb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gokFxDepthRb);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+        }
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    }
+    while (glGetError() != GL_NO_ERROR) { }
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
 /* (Re)create programs and render targets for a w x h frame. */
 static bool32 gokFxSetup(int w, int h)
 {
     int i;
+    bool32 ok = TRUE;
     if (gokFxProgFinal == 0)
     {
         gokFxProgBright = gokFxProgram(gokFxFragBright);
         gokFxProgBlur   = gokFxProgram(gokFxFragBlur);
         gokFxProgFinal  = gokFxProgram(gokFxFragFinal);
         if (!gokFxProgBright || !gokFxProgBlur || !gokFxProgFinal) return FALSE;
+        /* the shadow programs are optional: without them level 3 = level 2 */
+        gokFxProgAO     = gokFxProgram(gokFxFragAO);
+        gokFxProgAOBlur = gokFxProgram(gokFxFragAOBlur);
+        gokFxProgMul    = gokFxProgram(gokFxFragMul);
     }
     gokFxFreeTargets();
 
@@ -235,23 +445,35 @@ static bool32 gokFxSetup(int w, int h)
     gokFxH = h;
     gokFxBW = w / 4 > 1 ? w / 4 : 1;
     gokFxBH = h / 4 > 1 ? h / 4 : 1;
-    gokFxScene = gokFxTexture(w, h);
-    glGenFramebuffers(2, gokFxFbo);
-    for (i = 0; i < 2; i++)
+    gokFxAW = w / 2 > 1 ? w / 2 : 1;
+    gokFxAH = h / 2 > 1 ? h / 2 : 1;
+
+    if (!gokFxSceneTarget(w, h))
     {
-        gokFxBloomTex[i] = gokFxTexture(gokFxBW, gokFxBH);
-        glBindFramebuffer(GL_FRAMEBUFFER, gokFxFbo[i]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gokFxBloomTex[i], 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        GOK_FX_LOG("scene framebuffer incomplete");
+        ok = FALSE;
+    }
+    glGenFramebuffers(2, gokFxBloomFbo);
+    glGenFramebuffers(2, gokFxAOFbo);
+    for (i = 0; i < 2 && ok; i++)
+    {
+        gokFxBloomTex[i] = gokFxTexture(gokFxBW, gokFxBH, GL_LINEAR);
+        gokFxAOTex[i]    = gokFxTexture(gokFxAW, gokFxAH, GL_LINEAR);
+        if (!gokFxColorTarget(gokFxBloomFbo[i], gokFxBloomTex[i]) ||
+            !gokFxColorTarget(gokFxAOFbo[i], gokFxAOTex[i]))
         {
-            GOK_FX_LOG("bloom framebuffer incomplete");
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            return FALSE;
+            GOK_FX_LOG("effect framebuffer incomplete");
+            ok = FALSE;
         }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    GOK_FX_LOG("ready, %dx%d (bloom %dx%d)", w, h, gokFxBW, gokFxBH);
-    return TRUE;
+    if (ok)
+    {
+        GOK_FX_LOG("ready, %dx%d, depth texture %s, shadows %s", w, h,
+                   gokFxHaveDepthTex ? "yes" : "no",
+                   (gokFxHaveDepthTex && gokFxProgAO && gokFxProgAOBlur && gokFxProgMul) ? "on" : "off");
+    }
+    return ok;
 }
 
 static void gokFxQuad(void)
@@ -269,46 +491,23 @@ static void gokFxBindTex(GLenum unit, GLuint tex)
     glBindTexture(GL_TEXTURE_2D, tex);
 }
 
-/*-----------------------------------------------------------------------------
-    Name        : gokFxApply
-    Description : Post-process the finished frame in the back buffer.
-                  Called from rndFlush (game thread) before the cursor draw.
------------------------------------------------------------------------------*/
-void gokFxApply(void)
+/* Saved engine state around a pass. */
+typedef struct
 {
-    int level = gokFxLevel;
-    int w = MAIN_WindowWidthActual, h = MAIN_WindowHeightActual;
-    GLint prevTex0 = 0, prevTex1 = 0, prevActive = 0, prevProg = 0, prevFbo = 0;
+    GLint tex0, tex1, active, prog, fbo;
+} GokFxSaved;
 
-    bool32 fresh = gokFxSceneRendered;
-    gokFxSceneRendered = FALSE;
-
-    if (!fresh || level <= 0 || gokFxBroken || !gameIsRunning || w <= 0 || h <= 0) return;
-
-    while (glGetError() != GL_NO_ERROR) { }   /* don't blame us for older errors */
-
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+static void gokFxSave(GokFxSaved *s)
+{
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &s->active);
     glActiveTexture(GL_TEXTURE1);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &s->tex1);
     glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &s->tex0);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &s->prog);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &s->fbo);
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
                  GL_VIEWPORT_BIT | GL_SCISSOR_BIT);
-
-    /* textures lost with the context (app restored) -> rebuild */
-    if (w != gokFxW || h != gokFxH || !glIsTexture(gokFxScene))
-    {
-        if (!glIsProgram(gokFxProgFinal)) gokFxProgBright = gokFxProgBlur = gokFxProgFinal = 0;
-        if (!gokFxSetup(w, h))
-        {
-            gokFxBroken = TRUE;
-            GOK_FX_LOG("setup failed, post-processing disabled");
-            goto restore;
-        }
-    }
-
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
@@ -318,15 +517,172 @@ void gokFxApply(void)
     glDisable(GL_LIGHTING);
     glDepthMask(GL_FALSE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
 
-    /* the finished frame -> scene texture */
-    gokFxBindTex(GL_TEXTURE0, gokFxScene);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+static void gokFxRestore(const GokFxSaved *s, GLuint fbo)
+{
+    glUseProgram((GLuint)s->prog);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glPopAttrib();
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)s->tex1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)s->tex0);
+    glActiveTexture((GLenum)s->active);
+}
+
+static void gokFxFail(const char *what)
+{
+    gokFxBroken = TRUE;
+    GOK_FX_LOG("%s, effects disabled", what);
+}
+
+/*-----------------------------------------------------------------------------
+    Hooks
+-----------------------------------------------------------------------------*/
+
+/* rndRenderTask, before the frame is cleared: draw this frame into the
+   scene framebuffer. */
+void gokFxBeginFrame(void)
+{
+    int w = MAIN_WindowWidthActual, h = MAIN_WindowHeightActual;
+
+    gokFxRedirected = FALSE;
+    gokFxProjValid = FALSE;
+    gokFxLightValid = FALSE;
+    if (gokFxLevel <= 0 || gokFxBroken || !gameIsRunning || w <= 0 || h <= 0) return;
+
+    while (glGetError() != GL_NO_ERROR) { }   /* don't blame us for older errors */
+
+    /* size changed, or textures lost with the context (app restored) */
+    if (w != gokFxW || h != gokFxH || !glIsTexture(gokFxSceneTex))
+    {
+        GokFxSaved s;
+        gokFxSave(&s);
+        if (!glIsProgram(gokFxProgFinal))
+            gokFxProgBright = gokFxProgBlur = gokFxProgFinal = gokFxProgAO = gokFxProgAOBlur = gokFxProgMul = 0;
+        if (!gokFxSetup(w, h))
+        {
+            gokFxFail("setup failed");
+            gokFxRestore(&s, 0);
+            return;
+        }
+        gokFxRestore(&s, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxSceneFbo);
+    gokFxRedirected = TRUE;
+}
+
+/* rndMainViewRenderFunction, right after the 3D projection is set. */
+void gokFxCaptureView(void)
+{
+    if (!gokFxRedirected) return;
+    glGetFloatv(GL_PROJECTION_MATRIX, gokFxProj);
+    gokFxProjValid = gokFxProj[11] < -0.5f;   /* a perspective projection */
+    gokFxWantLight = TRUE;
+}
+
+/* lightPositionSet: the first light set after the 3D projection is the
+   main view's sun; keep it in eye space (modelview m * position). */
+void gokFxSetLight(const float *pos, const float *m)
+{
+    if (!gokFxWantLight) return;
+    gokFxWantLight = FALSE;
+    gokFxLightEye[0] = m[0] * pos[0] + m[4] * pos[1] + m[8]  * pos[2] + m[12] * pos[3];
+    gokFxLightEye[1] = m[1] * pos[0] + m[5] * pos[1] + m[9]  * pos[2] + m[13] * pos[3];
+    gokFxLightEye[2] = m[2] * pos[0] + m[6] * pos[1] + m[10] * pos[2] + m[14] * pos[3];
+    gokFxLightEye[3] = pos[3];
+    gokFxLightValid = TRUE;
+}
+
+/* mrRegionDraw, right after the 3D view and before the 2D overlays:
+   ambient occlusion and sun shadows into the scene. */
+void gokFxAfterScene(void)
+{
+    GokFxSaved s;
+    float aspect;
+
+    gokFxWantLight = FALSE;
+    if (!gokFxRedirected || gokFxLevel < 3 || !gokFxHaveDepthTex || !gokFxProjValid
+        || !gokFxProgAO || !gokFxProgAOBlur || !gokFxProgMul) return;
+
+    aspect = (float)gokFxW / (float)gokFxH;
+    gokFxSave(&s);
+
+    /* depth -> light factor (half size) */
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxAOFbo[0]);
+    glViewport(0, 0, gokFxAW, gokFxAH);
+    gokFxBindTex(GL_TEXTURE0, gokFxDepthTex);
+    glUseProgram(gokFxProgAO);
+    glUniform1i(glGetUniformLocation(gokFxProgAO, "uDepth"), 0);
+    glUniform4f(glGetUniformLocation(gokFxProgAO, "uProj"),
+                gokFxProj[0], gokFxProj[5], gokFxProj[10], gokFxProj[14]);
+    glUniform4f(glGetUniformLocation(gokFxProgAO, "uLight"),
+                gokFxLightEye[0], gokFxLightEye[1], gokFxLightEye[2], gokFxLightEye[3]);
+    glUniform2f(glGetUniformLocation(gokFxProgAO, "uTexel"), 1.0f / (float)gokFxW, 1.0f / (float)gokFxH);
+    glUniform1f(glGetUniformLocation(gokFxProgAO, "uAspect"), aspect);
+    glUniform1f(glGetUniformLocation(gokFxProgAO, "uRadius"), 0.03f);
+    glUniform1f(glGetUniformLocation(gokFxProgAO, "uShadowLen"), 8.0f);
+    glUniform1f(glGetUniformLocation(gokFxProgAO, "uShadowOn"), gokFxLightValid ? 1.0f : 0.0f);
+    gokFxQuad();
+
+    /* depth-aware blur, horizontal then vertical */
+    glUseProgram(gokFxProgAOBlur);
+    glUniform1i(glGetUniformLocation(gokFxProgAOBlur, "uTex"), 0);
+    glUniform1i(glGetUniformLocation(gokFxProgAOBlur, "uDepth"), 1);
+    glUniform4f(glGetUniformLocation(gokFxProgAOBlur, "uProj"),
+                gokFxProj[0], gokFxProj[5], gokFxProj[10], gokFxProj[14]);
+    gokFxBindTex(GL_TEXTURE1, gokFxDepthTex);
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxAOFbo[1]);
+    gokFxBindTex(GL_TEXTURE0, gokFxAOTex[0]);
+    glUniform2f(glGetUniformLocation(gokFxProgAOBlur, "uDir"), 1.0f / (float)gokFxAW, 0.0f);
+    gokFxQuad();
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxAOFbo[0]);
+    gokFxBindTex(GL_TEXTURE0, gokFxAOTex[1]);
+    glUniform2f(glGetUniformLocation(gokFxProgAOBlur, "uDir"), 0.0f, 1.0f / (float)gokFxAH);
+    gokFxQuad();
+
+    /* scene *= light factor */
+    glBindFramebuffer(GL_FRAMEBUFFER, gokFxSceneFbo);
+    glViewport(0, 0, gokFxW, gokFxH);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_DST_COLOR, GL_ZERO);
+    glUseProgram(gokFxProgMul);
+    glUniform1i(glGetUniformLocation(gokFxProgMul, "uTex"), 0);
+    gokFxBindTex(GL_TEXTURE0, gokFxAOTex[0]);
+    gokFxQuad();
+
+    if (glGetError() != GL_NO_ERROR)
+    {
+        /* only the shadow pass is at fault: drop it, keep the rest */
+        gokFxProgAO = 0;
+        GOK_FX_LOG("shadow pass GL error, shadows disabled");
+    }
+    gokFxRestore(&s, gokFxSceneFbo);
+}
+
+/*-----------------------------------------------------------------------------
+    Name        : gokFxApply
+    Description : Bloom, grade and anti-alias the scene framebuffer into the
+                  window. Called from rndFlush (game thread) before the
+                  cursor draw.
+-----------------------------------------------------------------------------*/
+void gokFxApply(void)
+{
+    GokFxSaved s;
+    int level = gokFxLevel;
+    int w = gokFxW, h = gokFxH;
+
+    if (!gokFxRedirected) return;
+    gokFxRedirected = FALSE;
+
+    gokFxSave(&s);
 
     if (level >= 2)
     {
         /* bright pass -> A, blur A -> B (horizontal), B -> A (vertical) */
-        glBindFramebuffer(GL_FRAMEBUFFER, gokFxFbo[0]);
+        gokFxBindTex(GL_TEXTURE0, gokFxSceneTex);
+        glBindFramebuffer(GL_FRAMEBUFFER, gokFxBloomFbo[0]);
         glViewport(0, 0, gokFxBW, gokFxBH);
         glUseProgram(gokFxProgBright);
         glUniform1i(glGetUniformLocation(gokFxProgBright, "uTex"), 0);
@@ -336,22 +692,22 @@ void gokFxApply(void)
 
         glUseProgram(gokFxProgBlur);
         glUniform1i(glGetUniformLocation(gokFxProgBlur, "uTex"), 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, gokFxFbo[1]);
+        glBindFramebuffer(GL_FRAMEBUFFER, gokFxBloomFbo[1]);
         gokFxBindTex(GL_TEXTURE0, gokFxBloomTex[0]);
         glUniform2f(glGetUniformLocation(gokFxProgBlur, "uDir"), 1.0f / (float)gokFxBW, 0.0f);
         gokFxQuad();
-        glBindFramebuffer(GL_FRAMEBUFFER, gokFxFbo[0]);
+        glBindFramebuffer(GL_FRAMEBUFFER, gokFxBloomFbo[0]);
         gokFxBindTex(GL_TEXTURE0, gokFxBloomTex[1]);
         glUniform2f(glGetUniformLocation(gokFxProgBlur, "uDir"), 0.0f, 1.0f / (float)gokFxBH);
         gokFxQuad();
     }
 
-    /* composite back into the frame */
-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+    /* composite into the window */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
     glUseProgram(gokFxProgFinal);
     gokFxBindTex(GL_TEXTURE1, gokFxBloomTex[0]);
-    gokFxBindTex(GL_TEXTURE0, gokFxScene);
+    gokFxBindTex(GL_TEXTURE0, gokFxSceneTex);
     glUniform1i(glGetUniformLocation(gokFxProgFinal, "uScene"), 0);
     glUniform1i(glGetUniformLocation(gokFxProgFinal, "uBloom"), 1);
     glUniform2f(glGetUniformLocation(gokFxProgFinal, "uTexel"), 1.0f / (float)w, 1.0f / (float)h);
@@ -359,29 +715,18 @@ void gokFxApply(void)
     glUniform1f(glGetUniformLocation(gokFxProgFinal, "uAspect"), (float)w / (float)h);
     gokFxQuad();
 
-    if (glGetError() != GL_NO_ERROR)
-    {
-        gokFxBroken = TRUE;
-        GOK_FX_LOG("GL error, post-processing disabled");
-    }
+    if (glGetError() != GL_NO_ERROR) gokFxFail("GL error");
 
-restore:
-    glUseProgram((GLuint)prevProg);
-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
-    glPopAttrib();
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex1);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
-    glActiveTexture((GLenum)prevActive);
+    /* the cursor and the swap go to the window */
+    gokFxRestore(&s, 0);
 }
 
-/* 0 = classic, 1 = remastered, 2 = remastered + bloom */
+/* 0 = classic, 1 = remastered, 2 = + bloom, 3 = + shadows */
 JNIEXPORT void JNICALL
 Java_org_homeworld_gok_HomeworldActivity_nativeSetFxLevel(JNIEnv *env, jobject obj, jint level)
 {
     (void)env; (void)obj;
-    gokFxLevel = level < 0 ? 0 : (level > 2 ? 2 : level);
+    gokFxLevel = level < 0 ? 0 : (level > 3 ? 3 : level);
 }
 
 #endif /* __ANDROID__ */

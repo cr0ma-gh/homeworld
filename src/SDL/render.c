@@ -2493,6 +2493,12 @@ void rndMainViewRenderFunction(Camera *camera)
     glLoadIdentity();
     rgluPerspective(camera->fieldofview, rndAspectRatio,    //set projection matrix
                     rndNear(camera->clipPlaneNear), camera->clipPlaneFar);
+#ifdef __ANDROID__
+    {
+        extern void gokFxCaptureView(void);   /* gok_fx.c: projection for the shadow pass */
+        gokFxCaptureView();
+    }
+#endif
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
@@ -3883,6 +3889,12 @@ DEFINE_TASK(rndRenderTask)
         }
 #endif
         glColor3ub(colRed(RND_StarColor), colGreen(RND_StarColor), colBlue(RND_StarColor));
+#ifdef __ANDROID__
+        {
+            extern void gokFxBeginFrame(void);  /* gok_fx.c: draw the frame offscreen */
+            gokFxBeginFrame();
+        }
+#endif
         if (lmActive)
         {
             rndClearToBlack();
