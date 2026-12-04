@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "Debug.h"
+#include "glinc.h"
 #include "Demo.h"
 #include "main.h"
 #include "Memory.h"
@@ -1097,7 +1098,18 @@ void regFunctionsDraw(void)
            drawFunction was left/resolved NULL (seen on the LAN lobby screens)
            would otherwise jump to address 0 -> SIGSEGV. */
         if (regRenderEvent[regNumberDraws].function != NULL)
+        {
+#ifdef __ANDROID__
+            extern bool32 feUiAtomMasked(void *atom);
+            regionhandle r = regRenderEvent[regNumberDraws].reg;
+            bool32 masked = r != NULL && feUiAtomMasked(r->atom);
+            if (masked) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            regRenderEvent[regNumberDraws].function(r);
+            if (masked) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#else
             regRenderEvent[regNumberDraws].function(regRenderEvent[regNumberDraws].reg);
+#endif
+        }
     }
     regRegionFrameDrawCount++;
 }

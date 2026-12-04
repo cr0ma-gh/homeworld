@@ -171,7 +171,7 @@ final class FeNative extends FrameLayout {
         for (int i = 0; scr != null && i < scr.length(); i++) {
             JSONArray e = scr.optJSONArray(i);
             if (e == null) continue;
-            screens.add(new int[] { e.optInt(0), e.optInt(2) });
+            screens.add(new int[] { e.optInt(0), e.optInt(2), e.optInt(3) });
             key.append('|').append(e.optInt(0)).append(e.optString(1));
         }
         List<El> els = new ArrayList<El>();
@@ -269,13 +269,19 @@ final class FeNative extends FrameLayout {
             if (base < 0) base = 0;
         }
         backdrop.setVisibility(game ? View.GONE : View.VISIBLE);
+        /* over a live 3D view the touches outside the native bar go to the game */
+        boolean overlay = false;
+        for (int[] sc : screens) if (sc[2] != 0) overlay = true;
+        setClickable(!overlay);
         backdrop.showLogo(false);
         backdrop.setVersion("");
         for (int i = Math.max(0, base); i < screens.size(); i++) {
             int index = screens.get(i)[0];
             List<El> mine = new ArrayList<El>();
             for (El e : els) if (e.screen == index) mine.add(e);
-            if (i == base) {
+            if (screens.get(i)[2] != 0) {          /* over a live 3D view: no scrim */
+                layer.addView(buildOverlay(mine), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            } else if (i == base) {
                 layer.addView(buildPage(mine), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
             } else {
                 View scrim = new View(getContext());
@@ -694,6 +700,56 @@ final class FeNative extends FrameLayout {
         lp.bottomMargin = dp(40);
         holder.addView(win, lp);
         return holder;
+    }
+
+    /** Sensors manager and the like: title top-left, the buttons in a bar
+        along the bottom, nothing over the 3D view in between. */
+    private View buildOverlay(List<El> els) {
+        index(els);
+        RectF bounds = new RectF(0, 0, logicalW, logicalH);
+        associate(els);
+        El title = takeTitle(els, bounds, 0.2f);
+        List<El> buttons = new ArrayList<El>();
+        for (El e : els) if (!e.used && (e.k == 'b' || e.k == 't')) buttons.add(e);
+        Collections.sort(buttons, new Comparator<El>() {
+            @Override public int compare(El a, El b) { return Float.compare(a.r.left, b.r.left); }
+        });
+        FrameLayout root = new FrameLayout(getContext());
+        if (title != null) {
+            TextView t = label(title.text.toUpperCase(Locale.ROOT), 20, C_HEAD, true);
+            t.setLetterSpacing(0.08f);
+            t.setShadowLayer(dp(3), 0, 0, 0xFF000000);
+            FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT);
+            tl.leftMargin = dp(16);
+            tl.topMargin = dp(10);
+            root.addView(t, tl);
+        }
+        LinearLayout bar = new LinearLayout(getContext());
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        bar.setBackground(bg(C_WIN, C_LINE_DIM, 2));
+        bar.setClickable(true);
+        for (int i = 0; i < buttons.size(); i++) {
+            El b = buttons.get(i);
+            TextView v = button(b, isClose(b), false);
+            v.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(14));
+            v.setPadding(dp(10), 0, dp(10), 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            bar.addView(v, lp);
+        }
+        FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        bl.leftMargin = dp(10);
+        bl.rightMargin = dp(10);
+        bl.bottomMargin = dp(8);
+        if (!buttons.isEmpty()) root.addView(bar, bl);
+        return root;
+    }
+
+    private static boolean isClose(El e) {
+        String c = (e.caption + " " + e.name).toUpperCase(Locale.ROOT);
+        return c.contains("CLOSE") || isQuit(e);
     }
 
     private View buildDialog(List<El> els) {

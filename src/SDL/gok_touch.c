@@ -756,6 +756,24 @@ static void gokHudBuild(void)
             }
             sub[sl] = '\0';
         }
+        {
+            /* tutorial instructions: shown in the native banner, not the engine box */
+            extern sdword tutTextVisible;
+            extern regionhandle tutTextRegion;
+            if (!cinema && tutTextVisible && tutTextRegion != NULL && tutTextRegion->atom != NULL
+                && ((featom *)tutTextRegion->atom)->pData != NULL)
+            {
+                const char *t = (const char *)((featom *)tutTextRegion->atom)->pData;
+                sl = 0;
+                for (; *t && sl + 1 < sizeof(sub); t++)
+                {
+                    char ch = *t;
+                    if (ch == '|' || ch == '\n' || ch == '\r') ch = ' ';
+                    sub[sl++] = ch;
+                }
+                sub[sl] = '\0';
+            }
+        }
         snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s",
                  inMenu, universePause ? 1 : 0,
                  (!inMenu && piePointSpecMode != PSM_Idle) ? 1 : 0,

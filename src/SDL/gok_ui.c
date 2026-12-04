@@ -542,7 +542,11 @@ static bool32 gokFeBgWasGame = FALSE;
 
 static void gokFeBackdropLoad(void)
 {
-    static const char *mission = "SinglePlayer/Mission01/Mission01.mission";
+    /* the tutorial's background has Kharak in it; mission 1 as a fallback */
+    static const char *missions[2] = { "Tutorials/Tutorial1/Tutorial1.mission",
+                                       "SinglePlayer/Mission01/Mission01.mission" };
+    const char *mission = missions[fileExists((char *)missions[0], 0) ? 0 : 1];
+    char dir[96];
     char name[64] = "default";
     char full[160];
     float theta = 0.0f, phi = 0.0f;
@@ -579,7 +583,10 @@ static void gokFeBackdropLoad(void)
     }
     btgSetTheta(theta);
     btgSetPhi(phi);
-    snprintf(full, sizeof(full), "SinglePlayer/Mission01/%s%s", name, strchr(name, '.') ? "" : ".btg");
+    strncpy(dir, mission, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    if (strrchr(dir, '/')) strrchr(dir, '/')[1] = 0;
+    snprintf(full, sizeof(full), "%s%s%s", dir, name, strchr(name, '.') ? "" : ".btg");
     if (!fileExists(full, 0))
     {
         snprintf(full, sizeof(full), "BTG/%s%s", name, strchr(name, '.') ? "" : ".btg");
@@ -591,8 +598,9 @@ static void gokFeBackdropLoad(void)
     btgLoad(full);
     {
         extern bool32 btgBrightestDirection(vector *out);
+        extern bool32 btgLargestStarDirection(vector *out);
         vector d;
-        if (btgBrightestDirection(&d))
+        if (btgLargestStarDirection(&d) || btgBrightestDirection(&d))
         {
             gokFeBgYaw = (float)atan2(d.y, d.x);
             gokFeBgPitch = (float)asin(d.z < -1 ? -1 : d.z > 1 ? 1 : d.z);

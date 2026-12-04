@@ -1420,3 +1420,31 @@ bool32 btgBrightestDirection(vector *out)
     return TRUE;
 }
 #endif
+
+#ifdef __ANDROID__
+/* Direction of the biggest bitmap "star" of the loaded background (planets
+   are drawn as such bitmaps). FALSE when there is none. */
+bool32 btgLargestStarDirection(vector *out)
+{
+    udword i, best = 0;
+    real64 bestSize = 0;
+    vector c;
+    real32 len;
+    if (btgHead == NULL || btgStars == NULL || btgTransStars == NULL) return FALSE;
+    for (i = 0; i < btgHead->numStars; i++)
+    {
+        real64 size;
+        if (!btgStars[i].glhandle) continue;
+        size = (real64)btgStars[i].width * btgStars[i].height * (btgStars[i].red + btgStars[i].green + btgStars[i].blue + 1);
+        if (size > bestSize) { bestSize = size; best = i; }
+    }
+    if (bestSize <= 0) return FALSE;
+    c.x = (btgTransStars[best].ll.x + btgTransStars[best].lr.x) * 0.5f;
+    c.y = (btgTransStars[best].ll.y + btgTransStars[best].lr.y) * 0.5f;
+    c.z = (btgTransStars[best].ll.z + btgTransStars[best].lr.z) * 0.5f;
+    len = (real32)sqrt(c.x * c.x + c.y * c.y + c.z * c.z);
+    if (len < 1e-3f) return FALSE;
+    out->x = c.x / len; out->y = c.y / len; out->z = c.z / len;
+    return TRUE;
+}
+#endif

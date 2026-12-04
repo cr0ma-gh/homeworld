@@ -1440,6 +1440,9 @@ rectangle   rect;
     {
         tutDrawTextPointers(&rect);
     }
+#ifdef __ANDROID__
+    return;                                     /* the text is in the native banner (gok_touch.c) */
+#endif
 
     // Draw the translucent blue box behind the text
     primRectTranslucent2(&rect, colRGBA(0, 0, 64, 192));

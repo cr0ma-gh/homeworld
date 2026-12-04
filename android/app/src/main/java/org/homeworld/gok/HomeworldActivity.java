@@ -905,7 +905,12 @@ public class HomeworldActivity extends SDLActivity {
             Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(64));
         t.setMaxWidth(dp(560));
         subtitleView = t;
-        hud.addView(t, lp);
+        /* outside the HUD: tutorial instructions also show over the sensors manager */
+        android.widget.RelativeLayout.LayoutParams rl = new android.widget.RelativeLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rl.addRule(android.widget.RelativeLayout.CENTER_HORIZONTAL);
+        rl.topMargin = dp(64);
+        mLayout.addView(t, rl);
         t.setVisibility(View.GONE);
     }
 
@@ -1141,12 +1146,13 @@ public class HomeworldActivity extends SDLActivity {
 
     private void applyVisibility() {
         if (hud == null) return;
+        subtitleView.setVisibility(subtitleView.getTag() != null && !cinema ? View.VISIBLE : View.GONE);
+        if (subtitleView.getVisibility() == View.VISIBLE && mLayout.getChildAt(mLayout.getChildCount() - 1) != subtitleView) subtitleView.bringToFront();
         if (inMenu || cinema) {
             hud.setVisibility(View.GONE);
             return;
         }
         hud.setVisibility(hudHidden ? View.INVISIBLE : View.VISIBLE);
-        subtitleView.setVisibility(subtitleView.getTag() != null && !hudHidden ? View.VISIBLE : View.GONE);
         int game = moveMode ? View.GONE : View.VISIBLE;
         int move = moveMode ? View.VISIBLE : View.GONE;
         for (View v : gameViews) v.setVisibility(game);

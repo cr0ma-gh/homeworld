@@ -3527,13 +3527,36 @@ bool32 feUiLegacyScreen(fescreen *screen)
     static const char *keep[] = {
         "RightClickMenu", "Group_Formations_submenu", "Group_Tactics_submenu", "PlayerListRightClick",
         "Say_Chatting_Screen", "Allies_Chatting_Screen", "Horse_Race", "HyperspaceRollCall",
-        "Sensors_manager", "FleetIntel", "Task_Bar", "Trader_Interface", "Single_Player_Objective",
+        "FleetIntel", "Task_Bar", "Trader_Interface", "Single_Player_Objective",
         "Fleet_manager", "Construction", "Launch_Manager", "Research", NULL };
     sdword i;
     if (screen == NULL || screen->name == NULL) return TRUE;
     for (i = 0; keep[i] != NULL; i++)
     {
         if (strncmp(screen->name, keep[i], strlen(keep[i])) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Screens laid over a live 3D view: native controls, no scrim, and the
+   engine keeps drawing only their user regions (the view itself). */
+static bool32 feUiOverlayScreen(fescreen *screen)
+{
+    return screen != NULL && screen->name != NULL && strncmp(screen->name, "Sensors_manager", 15) == 0;
+}
+
+/* Region.c: should this region's drawing be masked (native replacement)? */
+bool32 feUiAtomMasked(void *ptr)
+{
+    extern int gokUiFeNative;
+    featom *atom = (featom *)ptr;
+    sdword s;
+    if (!gokUiFeNative || atom == NULL || atom->type == FA_UserRegion) return FALSE;
+    for (s = 1; s <= feStackIndex; s++)
+    {
+        fescreen *screen = feStack[s].screen;
+        if (screen == NULL || !feUiOverlayScreen(screen)) continue;
+        if (atom >= screen->atoms && atom < screen->atoms + screen->nAtoms) return TRUE;
     }
     return FALSE;
 }
@@ -3607,7 +3630,7 @@ void feUiWrite(GokJson *j)
         if (screen == NULL || feStack[s].baseRegion == NULL) continue;
         gjf(j, "%s[%d,", first ? "" : ",", (int)s);
         gjs(j, screen->name);
-        gjf(j, ",%d]", feUiScreenIsPopup(screen) ? 1 : 0);
+        gjf(j, ",%d,%d]", feUiScreenIsPopup(screen) ? 1 : 0, feUiOverlayScreen(screen) ? 1 : 0);
         first = FALSE;
     }
     gjf(j, "],\"atoms\":[");
