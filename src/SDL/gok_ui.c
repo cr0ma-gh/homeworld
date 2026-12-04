@@ -557,6 +557,10 @@ static meshdata *gokFeWorldMesh(DerelictStaticInfo **out)
         InitStatDerelictInfo(si, PlanetOfOrigin);
         if (si->staticheader.LOD == NULL) return NULL;
         bitSet(si->staticheader.infoFlags, IF_InfoLoaded);
+        {
+            extern void trRegistryRefresh(void);
+            trRegistryRefresh();                 /* upload its textures */
+        }
         gokFeWorldRadius = 0.0f;
     }
     mesh = (meshdata *)si->staticheader.LOD->level[0].pData;
@@ -706,7 +710,7 @@ bool32 gokFeBackdropRender(void)
 
             glMatrixMode(GL_PROJECTION);
             glLoadIdentity();
-            rgluPerspective(btgFieldOfView, w / (h > 0 ? h : 1), dist * 0.2f, dist * 3.0f);
+            rgluPerspective(btgFieldOfView, w / (h > 0 ? h : 1), dist * 0.01f, dist * 4.0f);
             glMatrixMode(GL_MODELVIEW);
             {
                 /* light from the right, given in eye space */
@@ -721,16 +725,27 @@ bool32 gokFeBackdropRender(void)
                 glPopMatrix();
                 memcpy(lightDefaultLight.position, keep, sizeof(keep));
             }
+            {
+                GLfloat dif[4] = { 1.15f, 1.08f, 1.0f, 1.0f }, amb[4] = { 0.10f, 0.10f, 0.12f, 1.0f };
+                glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+                glLightfv(GL_LIGHT0, GL_AMBIENT, amb);
+            }
             glPushMatrix();
             glTranslatef((float)(cos(yaw) * cos(pitch)) * dist, (float)(sin(yaw) * cos(pitch)) * dist, (float)sin(pitch) * dist);
             glRotatef(t * 1.5f, 0.0f, 0.0f, 1.0f);
             glScalef(scale, scale, scale);
+            /* as the game draws its homeworld: textured, lit, back faces
+               culled, no depth test (a convex body) */
             rndLightingEnable(TRUE);
             rndNormalizeEnable(TRUE);
-            glEnable(GL_DEPTH_TEST);
-            glClear(GL_DEPTH_BUFFER_BIT);
-            meshObjectRender(&mesh->object[0], mesh->localMaterial, 0);
+            rndTextureEnable(TRUE);
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
             glDisable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+            glColor4ub(255, 255, 255, 255);
+            meshObjectRender(&mesh->object[0], mesh->localMaterial, 0);
+            rndTextureEnable(FALSE);
             rndNormalizeEnable(FALSE);
             rndLightingEnable(FALSE);
             glPopMatrix();

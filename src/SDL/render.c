@@ -4757,7 +4757,15 @@ void rndFlush(void)
         extern void gokFxApply(void);
         gokFxApply();         /* remastered post-processing, before the cursor */
     }
+#ifdef __ANDROID__
+    {
+        extern int gokUiFeNative;
+        if (!(gokUiFeNative && !gameIsRunning))      /* native menus: no engine cursor */
+            mouseDraw();
+    }
+#else
     mouseDraw();
+#endif
     {
         extern void gokTouchPerFrame(void);
         gokTouchPerFrame();   /* touch: delayed releases, long-press, HUD snapshot */
