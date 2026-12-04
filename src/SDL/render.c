@@ -4042,6 +4042,9 @@ DEFINE_TASK(rndRenderTask)
         mouseSelectCursorSetting();
         mouseSetCursorSetting();
         
+#ifdef __ANDROID__
+        if (!gokFeQuiet)
+#endif
         mouseDraw();                                        //draw mouse atop everything
       
         if ((universePause || !gameIsRunning)

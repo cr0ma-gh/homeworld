@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include "BTG.h"
+#include <math.h>
 
 #include "Camera.h"
 #include "Clipper.h"
@@ -1389,3 +1390,33 @@ void btgRender(void)
         glDisable(GL_DEPTH_TEST);
     }
 }
+
+#ifdef __ANDROID__
+/* Direction (unit vector) of the brightest part of the loaded background,
+   weighting each vertex by its brightness to the fourth power so a lit
+   planet wins over the dim nebulae. FALSE when nothing is loaded. */
+bool32 btgBrightestDirection(vector *out)
+{
+    udword i;
+    real64 sx = 0, sy = 0, sz = 0;
+    if (btgHead == NULL || btgVerts == NULL || btgTransVerts == NULL || btgHead->numVerts == 0) return FALSE;
+    for (i = 0; i < btgHead->numVerts; i++)
+    {
+        real64 l = (btgVerts[i].red * 0.3 + btgVerts[i].green * 0.5 + btgVerts[i].blue * 0.2) / 255.0;
+        real64 w;
+        l *= ((btgVerts[i].alpha * btgVerts[i].brightness) >> 8) / 255.0;
+        w = l * l * l * l;
+        sx += btgTransVerts[i].position.x * w;
+        sy += btgTransVerts[i].position.y * w;
+        sz += btgTransVerts[i].position.z * w;
+    }
+    {
+        real64 len = sqrt(sx * sx + sy * sy + sz * sz);
+        if (len < 1e-6) return FALSE;
+        out->x = (real32)(sx / len);
+        out->y = (real32)(sy / len);
+        out->z = (real32)(sz / len);
+    }
+    return TRUE;
+}
+#endif

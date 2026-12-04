@@ -352,6 +352,10 @@ void cpPreviewTexturePrepare(void)
 {
 #if PREVIEW_IMAGE
     real32 scalar0, scalar1;
+#ifdef __ANDROID__
+    extern int cpUiPreviewSerial;
+    cpUiPreviewSerial++;
+#endif
 
     scalar0 = cpScalarFromCurveGet(&colPickScalarCurve[whichRaceSelected * 2], colUbyteToReal(cpBaseHue), colUbyteToReal(cpBaseSaturation), colUbyteToReal(cpBaseValue));
     scalar1 = cpScalarFromCurveGet(&colPickScalarCurve[whichRaceSelected * 2 + 1], colUbyteToReal(cpStripeHue), colUbyteToReal(cpStripeSaturation), colUbyteToReal(cpStripeValue));
@@ -1375,6 +1379,29 @@ void cpColorsAddToPreviousList(color base, color stripe)
 
 static int cpUiRgb(color c) { return (colRed(c) << 16) | (colGreen(c) << 8) | colBlue(c); }
 
+/* The engine's own colourized preview picture (loaded from the game data),
+   as ARGB for the native colour picker. Bumped on every recolour. */
+int cpUiPreviewSerial = 1;
+
+int cpUiPreviewPixels(int *out, int max)
+{
+#if PREVIEW_IMAGE
+    int i, n = CP_PreviewWidth * CP_PreviewHeight;
+    ubyte *data;
+    if (cpPreviewImage == NULL || cpPreviewTexturePalette == NULL || max < n) return 0;
+    data = (ubyte *)cpPreviewImage->data;
+    for (i = 0; i < n; i++)
+    {
+        color c = cpPreviewTexturePalette[data[i]];
+        int a = colAlpha(c);
+        out[i] = (a << 24) | (colRed(c) << 16) | (colGreen(c) << 8) | colBlue(c);
+    }
+    return n;
+#else
+    return 0;
+#endif
+}
+
 void cpUiWrite(GokJson *j)
 {
     sdword i;
@@ -1388,7 +1415,7 @@ void cpUiWrite(GokJson *j)
             cpUiRgb(colPreviousColors[i].base), cpUiRgb(colPreviousColors[i].detail));
         first = FALSE;
     }
-    gjf(j, "]}");
+    gjf(j, "],\"pv\":%d,\"pw\":%d,\"ph\":%d}", cpPreviewImage != NULL ? cpUiPreviewSerial : 0, CP_PreviewWidth, CP_PreviewHeight);
 }
 
 void cpUiSet(int stripe, int rgb)

@@ -65,6 +65,16 @@ final class FeNative extends FrameLayout {
 
     interface Sender { void send(String action); }
 
+    interface PreviewSource { int[] pixels(); }
+
+    private PreviewSource previewSource;
+
+    void setPreviewSource(PreviewSource s) { previewSource = s; }
+
+    /* the game's own colourized preview picture */
+    private int cpPv, cpPw = 256, cpPh = 128, cpPvShown = -1;
+    private Bitmap cpBitmap;
+
     static final int C_HEAD      = 0xFFD5E0E2;
     static final int C_TEXT      = 0xFFC3CFD1;
     static final int C_MUTED     = 0xFF8C9DA1;
@@ -197,6 +207,18 @@ final class FeNative extends FrameLayout {
             cpMode = cp.optInt("mode");
             cpBase = cp.optInt("base");
             cpStripe = cp.optInt("stripe");
+            cpPv = cp.optInt("pv");
+            cpPw = Math.max(1, cp.optInt("pw", 256));
+            cpPh = Math.max(1, cp.optInt("ph", 128));
+            if (cpPv != 0 && cpPv != cpPvShown && previewSource != null) {
+                int[] px = previewSource.pixels();
+                if (px != null && px.length >= cpPw * cpPh) {
+                    if (cpBitmap == null || cpBitmap.getWidth() != cpPw || cpBitmap.getHeight() != cpPh)
+                        cpBitmap = Bitmap.createBitmap(cpPw, cpPh, Bitmap.Config.ARGB_8888);
+                    cpBitmap.setPixels(px, 0, cpPw, 0, 0, cpPw, cpPh);
+                    cpPvShown = cpPv;
+                }
+            }
             JSONArray prev = cp.optJSONArray("prev");
             for (int i = 0; i < 5; i++) {
                 JSONArray p = prev != null ? prev.optJSONArray(i) : null;
@@ -1550,56 +1572,29 @@ final class FeNative extends FrameLayout {
         }
     }
 
-    /** A plain ship silhouette in the base colour with a stripe band. */
+    /** The game's own colourized ship picture (ColPick.c preview image). */
     private final class ShipSwatch extends View {
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path hull = new Path(), band = new Path();
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final RectF dst = new RectF();
 
         ShipSwatch(Context c) { super(c); }
 
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
-            p.setShader(null);
-            p.setColor(C_CELL_DARK);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFF000000);
             c.drawRect(0, 0, w, h, p);
+            if (cpBitmap != null) {
+                float s = Math.min(w / cpBitmap.getWidth(), h / cpBitmap.getHeight());
+                float bw = cpBitmap.getWidth() * s, bh = cpBitmap.getHeight() * s;
+                dst.set((w - bw) / 2f, (h - bh) / 2f, (w + bw) / 2f, (h + bh) / 2f);
+                c.drawBitmap(cpBitmap, null, dst, p);
+            }
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(Math.max(1f, unit));
             p.setColor(C_LINE_DIM);
             c.drawRect(0, 0, w, h, p);
             p.setStyle(Paint.Style.FILL);
-            float cx = w / 2f, cy = h / 2f, s = Math.min(w, h * 1.6f) * 0.42f;
-            hull.reset();
-            hull.moveTo(cx + s, cy);
-            hull.lineTo(cx - s * 0.55f, cy - s * 0.42f);
-            hull.lineTo(cx - s * 0.85f, cy - s * 0.2f);
-            hull.lineTo(cx - s * 0.7f, cy);
-            hull.lineTo(cx - s * 0.85f, cy + s * 0.2f);
-            hull.lineTo(cx - s * 0.55f, cy + s * 0.42f);
-            hull.close();
-            int base = 0xFF000000 | cpBase, stripe = 0xFF000000 | cpStripe;
-            p.setShader(new LinearGradient(0, cy - s * 0.45f, 0, cy + s * 0.45f,
-                lighten(base, 0.35f), darken(base, 0.45f), Shader.TileMode.CLAMP));
-            c.drawPath(hull, p);
-            p.setShader(null);
-            band.reset();
-            band.moveTo(cx + s * 0.55f, cy - s * 0.06f);
-            band.lineTo(cx - s * 0.6f, cy - s * 0.26f);
-            band.lineTo(cx - s * 0.6f, cy - s * 0.14f);
-            band.lineTo(cx + s * 0.55f, cy + s * 0.02f);
-            band.close();
-            p.setColor(stripe);
-            c.drawPath(band, p);
-            band.reset();
-            band.moveTo(cx + s * 0.55f, cy + s * 0.06f);
-            band.lineTo(cx - s * 0.6f, cy + s * 0.26f);
-            band.lineTo(cx - s * 0.6f, cy + s * 0.14f);
-            band.lineTo(cx + s * 0.55f, cy - s * 0.02f);
-            band.close();
-            c.drawPath(band, p);
-            /* engine glow */
-            p.setShader(new RadialGradient(cx - s * 0.72f, cy, s * 0.22f, 0xCC9FE3FF, 0x009FE3FF, Shader.TileMode.CLAMP));
-            c.drawCircle(cx - s * 0.72f, cy, s * 0.22f, p);
-            p.setShader(null);
         }
     }
 

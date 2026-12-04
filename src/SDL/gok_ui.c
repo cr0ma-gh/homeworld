@@ -505,6 +505,22 @@ Java_org_homeworld_gok_HomeworldActivity_nativeUiState(JNIEnv *env, jobject obj)
     return out;
 }
 
+/* colour picker: the game's own colourized ship picture, ARGB */
+JNIEXPORT jintArray JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeCpPreview(JNIEnv *env, jobject obj)
+{
+    extern int cpUiPreviewPixels(int *out, int max);
+    static int buf[256 * 128];
+    jintArray arr;
+    int n;
+    (void)obj;
+    n = cpUiPreviewPixels(buf, 256 * 128);
+    if (n <= 0) return NULL;
+    arr = (*env)->NewIntArray(env, n);
+    if (arr != NULL) (*env)->SetIntArrayRegion(env, arr, 0, n, (const jint *)buf);
+    return arr;
+}
+
 #endif /* __ANDROID__ */
 
 /* ------------------------------------------------------------------------ */
@@ -514,12 +530,14 @@ Java_org_homeworld_gok_HomeworldActivity_nativeUiState(JNIEnv *env, jobject obj)
 #include <math.h>
 #include "BTG.h"
 #include "Camera.h"
+#include "FastMath.h"
 #include "File.h"
 #include "Memory.h"
 #include "rglu.h"
 #include "main.h"
 
 static int gokFeBgLoaded = 0;
+static float gokFeBgYaw = 0.0f, gokFeBgPitch = -0.08f;   /* where the planet is */
 static bool32 gokFeBgWasGame = FALSE;
 
 static void gokFeBackdropLoad(void)
@@ -571,6 +589,15 @@ static void gokFeBackdropLoad(void)
         strcpy(full, "BTG/default.btg");
     }
     btgLoad(full);
+    {
+        extern bool32 btgBrightestDirection(vector *out);
+        vector d;
+        if (btgBrightestDirection(&d))
+        {
+            gokFeBgYaw = (float)atan2(d.y, d.x);
+            gokFeBgPitch = (float)asin(d.z < -1 ? -1 : d.z > 1 ? 1 : d.z);
+        }
+    }
 }
 
 /* Called before the (hidden) engine menus are drawn: returns TRUE when the
@@ -593,7 +620,12 @@ bool32 gokFeBackdropRender(void)
     w = (float)MAIN_WindowWidth;
     h = (float)MAIN_WindowHeight;
     t = (float)SDL_GetTicks() / 1000.0f;
-    a = t * 0.012f;                              /* ~9 minutes a turn */
+    /* the planet on the left third of the screen, the view drifting slowly
+       around it; screen-left is the camera's +yaw side (z up) */
+    {
+        float hfov = 2.0f * (float)atan(tan(DEG_TO_RAD(btgFieldOfView) * 0.5f) * w / (h > 0 ? h : 1));
+        a = gokFeBgYaw - hfov * 0.22f + 0.06f * (float)sin(t * 0.05f);
+    }
 
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
@@ -602,7 +634,11 @@ bool32 gokFeBackdropRender(void)
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
-    rgluLookAt(0.0f, 0.0f, 0.0f, (float)cos(a), (float)sin(a), -0.08f, 0.0f, 0.0f, 1.0f);
+    {
+        float pitch = gokFeBgPitch * 0.85f + 0.02f * (float)sin(t * 0.037f);
+        rgluLookAt(0.0f, 0.0f, 0.0f, (float)(cos(a) * cos(pitch)), (float)(sin(a) * cos(pitch)), (float)sin(pitch),
+                   0.0f, 0.0f, 1.0f);
+    }
     btgRender();
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);

@@ -37,6 +37,7 @@ final class ManagerPanels {
     interface Bridge {
         String state();
         void action(String a);
+        int[] cpPreview();
     }
 
     /* palette shared with the HUD */
@@ -105,6 +106,9 @@ final class ManagerPanels {
         this.bridge = bridge;
         fe = new FeNative(ctx, unit, new FeNative.Sender() {
             @Override public void send(String a) { bridge.action(a); }
+        });
+        fe.setPreviewSource(new FeNative.PreviewSource() {
+            @Override public int[] pixels() { return bridge.cpPreview(); }
         });
         fe.setVisibility(View.GONE);
         parent.addView(fe, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,

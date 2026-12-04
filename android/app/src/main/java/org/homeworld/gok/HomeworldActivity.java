@@ -101,6 +101,7 @@ public class HomeworldActivity extends SDLActivity {
     public native String nativeGetHudState();
     public native String nativeUiState();
     public native void nativeUiAction(String action);
+    public native int[] nativeCpPreview();
 
     private float density = 1f;
     private float scale = 1f;       /* HUD laid out for 915x412 dp, shrunk to fit */
@@ -206,6 +207,9 @@ public class HomeworldActivity extends SDLActivity {
             buildHud();
             panels = new ManagerPanels(this, mLayout, density * scale, new ManagerPanels.Bridge() {
                 @Override public String state() { return nativeUiState(); }
+                @Override public int[] cpPreview() {
+                    try { return nativeCpPreview(); } catch (Throwable t) { return null; }
+                }
                 @Override public void action(String a) {
                     try { nativeUiAction(a); } catch (Throwable ignored) { }
                 }
