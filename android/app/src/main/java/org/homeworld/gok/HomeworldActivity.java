@@ -131,6 +131,10 @@ public class HomeworldActivity extends SDLActivity {
     private boolean lmbHeld = false;
     /* Post-processing: 0 classic, 1 remastered, 2 remastered + bloom (saved) */
     private int fxLevel = 2;
+    /* HUD fades out after a few idle seconds; any touch brings it back (saved) */
+    private static final long HUD_IDLE_MS = 5000;
+    private boolean hudAutoHide = true;
+    private boolean hudHidden = false;
 
     /* Keys held down by the HUD, released when it hides or the app pauses so
        nothing stays stuck. Main thread only. */
@@ -203,6 +207,8 @@ public class HomeworldActivity extends SDLActivity {
         try { nativeSetTapMode(tapMode); } catch (Throwable ignored) { }
         try { nativeSetCursorOnly(cursorOnly); } catch (Throwable ignored) { }
         fxLevel = getSharedPreferences("hud", MODE_PRIVATE).getInt("fxLevel", 2);
+        hudAutoHide = getSharedPreferences("hud", MODE_PRIVATE).getBoolean("autoHide", true);
+        scheduleHudHide();
         try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
 
         acquireMulticastLock();
@@ -548,12 +554,17 @@ public class HomeworldActivity extends SDLActivity {
             menu.getMenu().add(1, 100 + i, i, names[i]).setCheckable(true).setChecked(fxLevel == i);
         }
         menu.getMenu().setGroupCheckable(1, true, true);
-        menu.getMenu().add(2, 200, 3, "Gesture help");
+        menu.getMenu().add(2, 201, 3, "Auto-hide HUD").setCheckable(true).setChecked(hudAutoHide);
+        menu.getMenu().add(2, 200, 4, "Gesture help");
         menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override public boolean onMenuItemClick(android.view.MenuItem item) {
                 int id = item.getItemId();
                 if (id == 200) {
                     showHint();
+                } else if (id == 201) {
+                    hudAutoHide = !hudAutoHide;
+                    getSharedPreferences("hud", MODE_PRIVATE).edit().putBoolean("autoHide", hudAutoHide).apply();
+                    revealHud();
                 } else if (id >= 100 && id <= 102) {
                     fxLevel = id - 100;
                     try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
@@ -725,9 +736,9 @@ public class HomeworldActivity extends SDLActivity {
         col.setGravity(Gravity.CENTER_HORIZONTAL);
 
         CameraDisc disc = new CameraDisc(this);
-        disc.setContentDescription("Focus camera on selection");
+        disc.setContentDescription("Sensors manager");
         disc.setClickable(true);
-        disc.setOnClickListener(withHaptics(keyClick('f')));
+        disc.setOnClickListener(withHaptics(keyClick(SDLK_SPACE)));
         col.addView(disc, new LinearLayout.LayoutParams(dp(156), dp(56)));
 
         LinearLayout row = new LinearLayout(this);
@@ -1003,7 +1014,8 @@ public class HomeworldActivity extends SDLActivity {
         String summary = f.length > 9 ? f[9] : "";
 
         if (inMenu && !wasMenu) releaseHeldKeys();
-        if (moveMode && !wasMove) altitudeSlider.reset();
+        if (moveMode && !wasMove) { altitudeSlider.reset(); revealHud(); }
+        if (!inMenu && wasMenu) revealHud();
         if (!inMenu && wasMenu && !hintShown) {
             hintShown = true;
             showHint();
@@ -1038,13 +1050,62 @@ public class HomeworldActivity extends SDLActivity {
         try { return Integer.parseInt(s.trim()); } catch (Exception e) { return 0; }
     }
 
+    /* ------------------------------------------------------------------ */
+    /*  Auto-hide                                                          */
+    /* ------------------------------------------------------------------ */
+
+    private final Runnable hideHudRunnable = new Runnable() {
+        @Override public void run() {
+            if (hud == null || !hudAutoHide || inMenu || moveMode || lmbHeld
+                || hintPill.getVisibility() == View.VISIBLE) {
+                scheduleHudHide();
+                return;
+            }
+            hudHidden = true;
+            hud.animate().cancel();
+            hud.animate().alpha(0f).setDuration(400).withEndAction(new Runnable() {
+                @Override public void run() {
+                    /* invisible views take no touches: they reach the game */
+                    if (hudHidden) hud.setVisibility(View.INVISIBLE);
+                }
+            }).start();
+        }
+    };
+
+    private void scheduleHudHide() {
+        ui.removeCallbacks(hideHudRunnable);
+        if (hudAutoHide) ui.postDelayed(hideHudRunnable, HUD_IDLE_MS);
+    }
+
+    private void revealHud() {
+        if (hud != null && hudHidden) {
+            hudHidden = false;
+            hud.animate().cancel();
+            applyVisibility();
+            hud.animate().alpha(1f).setDuration(150).start();
+        } else if (hud != null && !hudHidden && hud.getAlpha() < 1f) {
+            hud.animate().cancel();
+            hud.setAlpha(1f);
+        }
+        scheduleHudHide();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN
+            || ev.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
+            revealHud();
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     private void applyVisibility() {
         if (hud == null) return;
         if (inMenu) {
             hud.setVisibility(View.GONE);
             return;
         }
-        hud.setVisibility(View.VISIBLE);
+        hud.setVisibility(hudHidden ? View.INVISIBLE : View.VISIBLE);
         int game = moveMode ? View.GONE : View.VISIBLE;
         int move = moveMode ? View.VISIBLE : View.GONE;
         for (View v : gameViews) v.setVisibility(game);
