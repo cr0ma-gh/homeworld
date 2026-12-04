@@ -99,10 +99,13 @@ public class HomeworldActivity extends SDLActivity {
     public native void nativeSetFxLevel(int level);
     public native boolean nativeIsInMenu();
     public native String nativeGetHudState();
+    public native String nativeUiState();
+    public native void nativeUiAction(String action);
 
     private float density = 1f;
     private float scale = 1f;       /* HUD laid out for 915x412 dp, shrunk to fit */
     private final Handler ui = new Handler();
+    private ManagerPanels panels;
     private boolean destroyed = false;
 
     /* HUD views */
@@ -148,7 +151,8 @@ public class HomeworldActivity extends SDLActivity {
         @Override public void run() {
             if (destroyed) return;
             pollHud();
-            ui.postDelayed(this, 150);
+            if (panels != null) panels.poll();
+            ui.postDelayed(this, panels != null && panels.isOpen() ? 100 : 150);
         }
     };
 
@@ -199,6 +203,12 @@ public class HomeworldActivity extends SDLActivity {
                 }
             }
             buildHud();
+            panels = new ManagerPanels(this, mLayout, density * scale, new ManagerPanels.Bridge() {
+                @Override public String state() { return nativeUiState(); }
+                @Override public void action(String a) {
+                    try { nativeUiAction(a); } catch (Throwable ignored) { }
+                }
+            });
             applyVisibility();
             ui.postDelayed(poll, 500);
         }

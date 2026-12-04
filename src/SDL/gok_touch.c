@@ -45,6 +45,7 @@
 #include "Select.h"
 #include "SoundEvent.h"
 #include "Universe.h"
+#include "gok_ui.h"
 
 extern void gokCameraPanScreen(float dxPixels, float dyPixels);  /* CameraCommand.c */
 extern void gokCameraFocusSelection(void);                       /* mainrgn.c */
@@ -755,6 +756,7 @@ void gokTouchPerFrame(void)
         gokHudFrame = 0;
         gokHudBuild();
     }
+    gokUiPerFrame();
 }
 
 /*-----------------------------------------------------------------------------
@@ -765,6 +767,9 @@ bool32 gokHandleUserEvent(const SDL_UserEvent *ue)
 {
     switch (ue->code)
     {
+        case GOK_UEV_UI:
+            gokUiDrainActions();
+            return TRUE;
         case GOK_UEV_MOVE_SHIPS:
             if (!GOK_IN_GAMEPLAY()) return TRUE;
             if (piePointSpecMode != PSM_Idle)

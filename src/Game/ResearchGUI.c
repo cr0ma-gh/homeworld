@@ -2492,3 +2492,173 @@ void rmGUIShutdown(void)
         }
     }
 }
+
+#ifdef __ANDROID__
+/*=============================================================================
+    Native Android UI (see SDL/gok_ui.h): snapshot and actions.
+=============================================================================*/
+#include "gok_ui.h"
+
+void rmUiWrite(GokJson *j)
+{
+    Player *player = universe.curPlayerPtr;
+    PlayerResearchInfo *research;
+    sdword index;
+    bool32 first = TRUE;
+
+    if (player == NULL) return;
+    research = &player->researchinfo;
+
+    rmUpdateTechList();
+
+    gjf(j, "\"labs\":[");
+    for (index = 0; index < NUM_RESEARCHLABS; index++)
+    {
+        ResearchLab *lab = &research->researchlabs[index];
+        sdword pct = 0;
+        const char *name = "";
+        if (lab->labstatus == LS_RESEARCHITEM && lab->topic != NULL)
+        {
+            real32 total = research->techstat->TimeToComplete[lab->topic->techresearch];
+            if (total > 0.0f)
+                pct = (sdword)(100.0f * (1.0f - lab->topic->timeleft / total));
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            name = RaceSpecificTechTypeToNiceString(lab->topic->techresearch, player->race);
+        }
+        gjf(j, "%s{\"st\":%d,\"sel\":%d,\"pct\":%d,\"tech\":%d,\"name\":", index ? "," : "",
+            (int)lab->labstatus, labbuttons[index].selected ? 1 : 0, (int)pct,
+            (lab->labstatus == LS_RESEARCHITEM && lab->topic) ? (int)lab->topic->techresearch : -1);
+        gjs(j, name);
+        gjf(j, "}");
+    }
+    gjf(j, "],\"techs\":[");
+
+    for (index = 0; PlayerTechList != NULL && PlayerTechList[index].itemtype != ITEM_ENDLIST; index++)
+    {
+        TechPrintList *t = &PlayerTechList[index];
+        if (t->itemtype == ITEM_CLASSHEADER)
+        {
+            if (t->itemstat != STAT_CANPRINT) continue;
+            gjf(j, "%s{\"k\":\"h\",\"name\":", first ? "" : ",");
+            gjs(j, strGetString(t->itemID + strTechHeadingOffset));
+        }
+        else if (t->itemtype == ITEM_TECHNOLOGY)
+        {
+            if (t->itemstat == STAT_CANTRESEARCH || t->itemstat == STAT_CANTPRINT) continue;
+            gjf(j, "%s{\"k\":\"t\",\"id\":%d,\"st\":%d,\"name\":", first ? "" : ",",
+                (int)t->itemID, (int)t->itemstat);
+            gjs(j, RaceSpecificTechTypeToNiceString(t->itemID, player->race));
+        }
+        else
+        {
+            continue;
+        }
+        gjf(j, "}");
+        first = FALSE;
+    }
+    gjf(j, "],\"info\":%d,\"desc\":", (int)techinfo);
+
+    if (techinfo != -1)
+    {
+        static char text[4096];
+        if (techinfo == DDDFDFGFTech)
+            strncpy(text, strGetString(player->race == R1 ? strR1DDDFTechinfo : strR2DFGFTechinfo), 3000);
+        else if (techinfo == CloakDefenseFighter)
+            strncpy(text, strGetString(player->race == R1 ? strR1CloakFighterinfo : strR2DefenseFighterTechinfo), 3000);
+        else
+            strncpy(text, strGetString(techinfo + (player->race == R1 ? strTechInfoOffsetR1 : strTechInfoOffsetR2)), 3000);
+        text[3000] = '\0';
+        getShipBuild(text);
+        gjs(j, text);
+    }
+    else
+    {
+        gjs(j, "");
+    }
+}
+
+static void rmUiStart(TechnologyType tech)
+{
+    Player *player = universe.curPlayerPtr;
+    sdword index;
+    bool32 found = FALSE;
+
+    if ((tutorial == TUTORIAL_ONLY) && !tutEnable.bResearchResearch) return;
+    if (TechToBit(tech) & player->researchinfo.HasTechnology) return;
+
+    for (index = 0; index < NUM_RESEARCHLABS && !found; index++)
+    {
+        if (labbuttons[index].selected && labbuttons[index].lab->labstatus == LS_NORESEARCHITEM)
+            found = TRUE;
+    }
+    if (!found)
+    {
+        index = rmFindFreeLab(player);
+        if (index == -1) return;
+        labbuttons[index].selected = TRUE;
+    }
+    for (index = 0; index < NUM_RESEARCHLABS; index++)
+    {
+        if (labbuttons[index].selected && labbuttons[index].lab->labstatus == LS_NORESEARCHITEM)
+        {
+            if (!multiPlayerGame)
+            {
+                rmAssignPlayersLabToResearch(player, index, tech);
+            }
+            else
+            {
+                clWrapResearch(RESEARCH_SUBCOMMAND_START, universe.curPlayerIndex, index, tech);
+                labbuttons[index].lab->labstatus = LS_RESEARCHITEMSOON;
+                labbuttons[index].lab->topic = NULL;
+            }
+            labbuttons[index].pulsepos = 0;
+            labbuttons[index].selected = FALSE;
+        }
+    }
+    if (player->race == R1)
+        speechEventFleet(COMM_F_Research_R1_Start, tech, universe.curPlayerIndex);
+    else if (player->race == R2)
+        speechEventFleet(COMM_F_Research_R2_Start, tech, universe.curPlayerIndex);
+    rmDirtyTechList();
+}
+
+void rmUiAction(const char *verb, int a, int b)
+{
+    (void)b;
+    if (strcmp(verb, "close") == 0)
+    {
+        rmExitMenu(NULL, NULL);
+    }
+    else if (strcmp(verb, "info") == 0)
+    {
+        techinfo = (a >= 0 && a < NumTechnologies) ? (TechnologyType)a : -1;
+    }
+    else if (strcmp(verb, "research") == 0)
+    {
+        if (a >= 0 && a < NumTechnologies) rmUiStart((TechnologyType)a);
+    }
+    else if (strcmp(verb, "lab") == 0)
+    {
+        if (a >= 0 && a < NUM_RESEARCHLABS && labbuttons[a].lab != NULL &&
+            labbuttons[a].lab->labstatus != LS_NORESEARCHSHIP)
+        {
+            labbuttons[a].selected = !labbuttons[a].selected;
+        }
+    }
+    else if (strcmp(verb, "stop") == 0)
+    {
+        if (a >= 0 && a < NUM_RESEARCHLABS && labbuttons[a].lab != NULL &&
+            labbuttons[a].lab->labstatus == LS_RESEARCHITEM)
+        {
+            if ((tutorial == TUTORIAL_ONLY) && !tutEnable.bResearchClearLab) return;
+            if (!multiPlayerGame)
+                rmClearResearchlab(universe.curPlayerPtr, a);
+            else
+                clWrapResearch(RESEARCH_SUBCOMMAND_STOP, universe.curPlayerIndex, a, 0);
+            speechEventFleet(COMM_F_Research_Stop, 0, universe.curPlayerIndex);
+            rmDirtyTechList();
+        }
+    }
+}
+#endif /* __ANDROID__ */

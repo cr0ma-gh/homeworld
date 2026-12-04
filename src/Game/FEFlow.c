@@ -3488,3 +3488,99 @@ regionhandle feFindRadioButtonRegion(regionhandle temp, bool32 selected)
     return ((regionhandle)atom->region) ;  //returns NULL if region not found
 }
 
+
+#ifdef __ANDROID__
+/*=============================================================================
+    Native Android UI (see SDL/gok_ui.h): every front-end screen on the
+    stack, as a flat list of on-screen controls in logical pixels. The
+    Android side repaints them crisply at the same places; touches still go
+    to the engine, so behaviour is unchanged.
+=============================================================================*/
+#include "gok_ui.h"
+
+static const char *feUiAtomText(featom *atom)
+{
+    sdword index;
+    char *string = (char *)atom->pData;
+    if (string == NULL) return "";
+    for (index = 0; index < (sdword)strCurLanguage; index++)
+    {
+        string = (char *)memchr(string, 0, SDWORD_Max) + 1;
+    }
+    return string;
+}
+
+void feUiWrite(GokJson *j)
+{
+    sdword s, a;
+    bool32 first = TRUE;
+
+    gjf(j, "\"w\":%d,\"h\":%d,\"atoms\":[", (int)MAIN_WindowWidth, (int)MAIN_WindowHeight);
+    for (s = 1; s <= feStackIndex; s++)
+    {
+        fescreen *screen = feStack[s].screen;
+        if (screen == NULL || feStack[s].baseRegion == NULL) continue;
+        for (a = 1; a < screen->nAtoms; a++)
+        {
+            featom *atom = &screen->atoms[a];
+            regionhandle reg = (regionhandle)atom->region;
+            char kind;
+            udword st = 0;
+            sdword fh = 0;
+            const char *txt = "";
+
+            if (reg == NULL) continue;
+            switch (atom->type)
+            {
+                case FA_Button:
+                case FA_BitmapButton:
+                case FA_DragButton:    kind = 'b'; break;
+                case FA_CheckBox:      kind = 'c'; break;
+                case FA_ToggleButton:  kind = 't'; break;
+                case FA_RadioButton:   kind = 'r'; break;
+                case FA_StaticText:    kind = 's'; break;
+                case FA_DecorativeRegion: kind = 'd'; break;
+                case FA_OpaqueDecorativeRegion: kind = 'o'; break;
+                case FA_Divider:       kind = 'v'; break;
+                case FA_UserRegion:
+                case FA_ScrollBar:
+                case FA_StatusBar:
+                case FA_TextEntry:
+                case FA_ListViewExpandButton:
+                case FA_TitleBar:
+                case FA_MenuItem:
+                case FA_CutoutRegion:
+                case FA_ListWindow:
+                case FA_HorizSlider:
+                case FA_VertSlider:    kind = 'h'; break;   /* engine-drawn content */
+                default:                                     /* plain rectangle */
+                    kind = bitTest(atom->flags, FAF_Background) ? 'g' : 'p';   /* g: backdrop fill */
+                    break;
+            }
+            if (kind != 'h' && (bitTest(atom->flags, FAF_Hidden) || reg->drawFunction == NULL)) continue;
+            if (bitTest(atom->status, FAS_Checked)) st |= 1;
+            if (bitTest(atom->flags, FAF_Disabled) || bitTest(reg->status, RSF_RegionDisabled)) st |= 2;
+            if (atom->type == FA_BitmapButton) st |= 4;
+            if (bitTest(atom->flags, FAF_ContentsVisible)) st |= 64;
+            if (bitTest(atom->flags, FAF_BorderVisible)) st |= 128;
+            if (kind == 's')
+            {
+                fonthandle save = fontMakeCurrent((fonthandle)atom->attribs);
+                fh = fontHeight(" ");
+                fontMakeCurrent(save);
+                txt = feUiAtomText(atom);
+                st |= (udword)((atom->flags & FAM_Justification) >> 16) << 4;   /* 1 left, 2 right, 3 centre */
+            }
+            gjf(j, "%s[\"%c\",%d,%d,%d,%d,%u,%d,%u,", first ? "" : ",", kind,
+                (int)reg->rect.x0, (int)reg->rect.y0, (int)reg->rect.x1, (int)reg->rect.y1,
+                (unsigned)st, (int)fh,
+                (unsigned)((colRed(atom->contentColor) << 16) | (colGreen(atom->contentColor) << 8) |
+                           colBlue(atom->contentColor)));
+            gjs(j, txt);
+            gjf(j, "]");
+            first = FALSE;
+        }
+    }
+    gjf(j, "]");
+}
+#endif /* __ANDROID__ */

@@ -21,7 +21,7 @@ file(GLOB MISSION_SRC ${GEN_MISSIONS}/*.c)
 # Full SDL/platform layer (mirrors meson src_sdl), now INCLUDING the GL pipeline
 # and entry point (render.c, rinit.c, prim2d/3d, rglu, texreg, main.c).
 set(SDL_SRC
-    avi font gok_fx gok_touch main mainrgn mixfft mouse NetworkInterface prim2d prim3d Queue
+    avi font gok_fx gok_touch gok_ui main mainrgn mixfft mouse NetworkInterface prim2d prim3d Queue
     render rglu rinit screenshot smixer soundlow sstream texreg TimeoutTimer
     Titan TitanInterfaceC utility fqcodec fqeffect fquant dct)
 list(TRANSFORM SDL_SRC PREPEND ${GAME_ROOT}/SDL/)

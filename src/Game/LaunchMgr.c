@@ -1993,3 +1993,136 @@ void lmLaunchCapableShipDied(Ship *ship)
     regRecursiveSetDirty(lmBaseRegion);
 //    }
 }
+
+#ifdef __ANDROID__
+/*=============================================================================
+    Native Android UI (see SDL/gok_ui.h): snapshot and actions.
+=============================================================================*/
+#include "gok_ui.h"
+
+void lmUiWrite(GokJson *j)
+{
+    sdword count[TOTAL_NUM_SHIPS];
+    sdword i;
+    bool32 first = TRUE;
+    udword bit;
+    Node *walk;
+
+    gjf(j, "\"sel\":%d,\"carriers\":[", (int)lmCurrentSelect);
+    if (universe.curPlayerPtr && universe.curPlayerPtr->PlayerMothership)
+    {
+        gjf(j, "{\"i\":0,\"name\":");
+        gjs(j, ShipTypeToNiceStr(universe.curPlayerPtr->PlayerMothership->shiptype));
+        gjf(j, "}");
+        first = FALSE;
+    }
+    for (i = 0; i < NUM_LMCARRIERS; i++)
+    {
+        if (lmCarrierX[i] != NULL)
+        {
+            char name[64];
+            snprintf(name, sizeof(name), "%s %d", ShipTypeToNiceStr(lmCarrierX[i]->shiptype), (int)(i + 1));
+            gjf(j, "%s{\"i\":%d,\"name\":", first ? "" : ",", (int)(i + 1));
+            gjs(j, name);
+            gjf(j, "}");
+            first = FALSE;
+        }
+    }
+    gjf(j, "]");
+
+    if (launchship == NULL || launchship->shipsInsideMe == NULL || launchship->staticinfo == NULL)
+    {
+        gjf(j, ",\"ships\":[]");
+        return;
+    }
+
+    bit = (lmCurrentSelect == 0) ? BIT0 : (BIT0 << lmCurrentSelect);
+    gjf(j, ",\"auto\":%d,\"fUsed\":%d,\"fMax\":%d,\"cUsed\":%d,\"cMax\":%d,\"ships\":[",
+        (universe.curPlayerPtr->autoLaunch & bit) ? 1 : 0,
+        (int)launchship->shipsInsideMe->FightersInsideme, (int)launchship->staticinfo->maxDockableFighters,
+        (int)launchship->shipsInsideMe->CorvettesInsideme, (int)launchship->staticinfo->maxDockableCorvettes);
+
+    memset(count, 0, sizeof(count));
+    for (walk = launchship->shipsInsideMe->insideList.head; walk != NULL; walk = walk->next)
+    {
+        Ship *s = ((InsideShip *)listGetStructOfNode(walk))->ship;
+        if (s != NULL && s->shiptype >= 0 && s->shiptype < TOTAL_NUM_SHIPS) count[s->shiptype]++;
+    }
+    first = TRUE;
+    for (i = 0; PrintOrder[i] != -1; i++)
+    {
+        sdword t = PrintOrder[i];
+        if (t == LM_FIGHTER_SPACER || t == LM_CORVETTE_SPACER || t < 0 || t >= TOTAL_NUM_SHIPS) continue;
+        if (count[t] == 0) continue;
+        gjf(j, "%s{\"t\":%d,\"n\":%d,\"name\":", first ? "" : ",", (int)t, (int)count[t]);
+        gjs(j, ShipTypeToNiceStr((ShipType)t));
+        gjf(j, "}");
+        first = FALSE;
+    }
+    gjf(j, "]");
+}
+
+static void lmUiLaunchType(sdword type)
+{
+    Node *walk;
+    sdword n = 0, i = 0;
+    SelectCommand *selection;
+
+    if ((tutorial == TUTORIAL_ONLY) && !tutEnable.bLaunchLaunch) return;
+    if (shipsin == NULL) return;
+    for (walk = shipsin->insideList.head; walk != NULL; walk = walk->next)
+    {
+        if (((InsideShip *)listGetStructOfNode(walk))->ship->shiptype == type) n++;
+    }
+    if (n == 0) return;
+    selection = memAlloc(sizeofSelectCommand(n), "launchships", 0);
+    selection->numShips = n;
+    for (walk = shipsin->insideList.head; walk != NULL; walk = walk->next)
+    {
+        Ship *s = ((InsideShip *)listGetStructOfNode(walk))->ship;
+        if (s->shiptype == type) selection->ShipPtr[i++] = s;
+    }
+    clWrapLaunchMultipleShips(&universe.mainCommandLayer, selection, launchship);
+    memFree(selection);
+    speechEventFleet(COMM_F_Launch, 0, universe.curPlayerIndex);
+}
+
+void lmUiAction(const char *verb, int a, int b)
+{
+    (void)b;
+    if (strcmp(verb, "close") == 0)
+    {
+        lmClose(NULL, NULL);
+    }
+    else if (strcmp(verb, "all") == 0)
+    {
+        lmLaunchAll(NULL, NULL);
+    }
+    else if (strcmp(verb, "launch") == 0)
+    {
+        lmUiLaunchType(a);
+    }
+    else if (strcmp(verb, "auto") == 0)
+    {
+        udword bit = (lmCurrentSelect == 0) ? BIT0 : (BIT0 << lmCurrentSelect);
+        udword newAuto = universe.curPlayerPtr->autoLaunch;
+        if (a) newAuto |= bit; else newAuto &= ~bit;    /* bit set = launch automatically */
+        clWrapAutoLaunch(newAuto, universe.curPlayerIndex);
+    }
+    else if (strcmp(verb, "carrier") == 0)
+    {
+        if (a == 0 && lmCurrentSelect != 0 && universe.curPlayerPtr->PlayerMothership != NULL)
+        {
+            lmCurrentSelect = 0;
+            lmReLaunch(universe.curPlayerPtr->PlayerMothership);
+            lmUpdateShipView();
+        }
+        else if (a >= 1 && a <= NUM_LMCARRIERS && lmCarrierX[a - 1] != NULL && lmCurrentSelect != a)
+        {
+            lmCurrentSelect = a;
+            lmReLaunch(lmCarrierX[a - 1]);
+            lmUpdateShipView();
+        }
+    }
+}
+#endif /* __ANDROID__ */

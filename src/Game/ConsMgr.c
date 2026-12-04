@@ -4544,3 +4544,164 @@ void LoadConsMgrDetermOptional(void)
         listInit(&cmDetermProgress);
     }
 }
+
+#ifdef __ANDROID__
+/*=============================================================================
+    Native Android UI (see SDL/gok_ui.h): snapshot and actions.
+=============================================================================*/
+#include "gok_ui.h"
+
+static void cmUiSelectOnly(shipsinprogress *factory, ShipType type)
+{
+    sdword i;
+    for (i = 0; i < TOTAL_STD_SHIPS; i++)
+    {
+        factory->progress[i].selected = FALSE;
+    }
+    factory->progress[type].selected = TRUE;
+}
+
+void cmUiWrite(GokJson *j)
+{
+    sdword index, i, queuedCost = 0;
+    shipsinprogress *factory = curshipsInProgress;
+    bool32 first = TRUE;
+    bool32 flashing = (taskTimeElapsed - ExceededCapsFrames < FLASH_TIMER);
+
+    gjf(j, "\"ru\":%d,\"sel\":%d,\"factories\":[",
+        universe.curPlayerPtr ? (int)universe.curPlayerPtr->resourceUnits : 0, (int)cmCurrentSelect);
+    if (universe.curPlayerPtr && universe.curPlayerPtr->PlayerMothership)
+    {
+        gjf(j, "{\"i\":0,\"name\":");
+        gjs(j, ShipTypeToNiceStr(universe.curPlayerPtr->PlayerMothership->shiptype));
+        gjf(j, "}");
+        first = FALSE;
+    }
+    for (i = 0; i < NUM_CMCARRIERS; i++)
+    {
+        if (cmCarrierX[i] != NULL)
+        {
+            char name[64];
+            snprintf(name, sizeof(name), "%s %d", ShipTypeToNiceStr(cmCarrierX[i]->shiptype), (int)(i + 1));
+            gjf(j, "%s{\"i\":%d,\"name\":", first ? "" : ",", (int)(i + 1));
+            gjs(j, name);
+            gjf(j, "}");
+            first = FALSE;
+        }
+    }
+    gjf(j, "],\"rows\":[");
+
+    first = TRUE;
+    for (index = 0; factory != NULL && cmShipsAvailable[index].nJobs != -1; index++)
+    {
+        shipavailable *av = &cmShipsAvailable[index];
+        if (av->itemtype == ITEM_SHIP && av->itemstat == STAT_CANBUILD && av->info != NULL)
+        {
+            shipinprogress *p = &factory->progress[av->info->shiptype];
+            sdword p1 = 0, p2 = 0;
+            if (p->nJobs > 0 && p->timeStart > 0 && p->nJobsTotal > 0)
+            {
+                p1 = 100 - p->timeLeft * 100 / p->timeStart;
+                p2 = 100 - (p->timeLeft + (p->nJobs - 1) * p->timeStart) * 100 /
+                           (p->timeStart * p->nJobsTotal);
+            }
+            queuedCost += av->nJobs * av->info->buildCost;
+            gjf(j, "%s{\"k\":\"s\",\"i\":%d,\"t\":%d,\"cost\":%d,\"q\":%d,\"b\":%d,\"tot\":%d,"
+                   "\"p1\":%d,\"p2\":%d,\"pause\":%d,\"sel\":%d,\"cap\":%d,\"name\":",
+                first ? "" : ",", (int)index, (int)av->info->shiptype, (int)av->info->buildCost,
+                (int)av->nJobs, (int)p->nJobs, (int)p->nJobsTotal, (int)p1, (int)p2,
+                p->paused ? 1 : 0, p->selected ? 1 : 0,
+                (flashing && ShipNumberExceeded == index) ? 1 : 0);
+            gjs(j, ShipTypeToNiceStr(av->info->shiptype));
+            gjf(j, "}");
+            first = FALSE;
+        }
+        else if (av->itemtype == ITEM_CLASS && av->itemstat == STAT_PRINT)
+        {
+            char head[96];
+            const char *cls = (av->type == CLASS_Destroyer) ? strGetString(strCLASS_SuperCapital)
+                                                             : ShipClassToNiceStr(av->type);
+            snprintf(head, sizeof(head), "%s %s", cls, strGetString(strCLASS_Class));
+            gjf(j, "%s{\"k\":\"h\",\"name\":", first ? "" : ",");
+            gjs(j, head);
+            gjf(j, "}");
+            first = FALSE;
+        }
+    }
+    gjf(j, "],\"queued\":%d", (int)queuedCost);
+}
+
+void cmUiAction(const char *verb, int a, int b)
+{
+    shipsinprogress *factory = curshipsInProgress;
+    sdword count = 0, i;
+
+    if (factory == NULL) return;
+    for (count = 0; cmShipsAvailable[count].nJobs != -1; count++) ;
+
+    if (strcmp(verb, "close") == 0)
+    {
+        cmClose(NULL, NULL);
+    }
+    else if (strcmp(verb, "build") == 0)
+    {
+        cmBuildShips(NULL, NULL);
+    }
+    else if (strcmp(verb, "factory") == 0)
+    {
+        if (a == 0 && cmCurrentSelect != 0 && universe.curPlayerPtr->PlayerMothership != NULL)
+        {
+            cmCurrentSelect = 0;
+            cmUpdateFactory(universe.curPlayerPtr->PlayerMothership);
+            speechEventFleetVar(COMM_F_BuildCenterSelected, 0, 0, universe.curPlayerIndex);
+            updateShipView();
+        }
+        else if (a >= 1 && a <= NUM_CMCARRIERS && cmCarrierX[a - 1] != NULL && cmCurrentSelect != a)
+        {
+            cmCurrentSelect = a;
+            cmUpdateFactory(cmCarrierX[a - 1]);
+            speechEventFleetVar(COMM_F_BuildCenterSelected, 0, 1, universe.curPlayerIndex);
+            updateShipView();
+        }
+    }
+    else if (a >= 0 && a < count && cmShipsAvailable[a].itemtype == ITEM_SHIP &&
+             cmShipsAvailable[a].itemstat == STAT_CANBUILD && cmShipsAvailable[a].info != NULL)
+    {
+        ShipType type = cmShipsAvailable[a].info->shiptype;
+        if (b < 1) b = 1;
+        if (b > 50) b = 50;
+
+        if (strcmp(verb, "inc") == 0)
+        {
+            if ((tutorial == TUTORIAL_ONLY) && tutIsBuildShipRestricted(type)) return;
+            for (i = 0; i < b; i++)
+            {
+                if (!cmIncrement(factory, (uword)a)) break;
+            }
+        }
+        else if (strcmp(verb, "dec") == 0)
+        {
+            for (i = 0; i < b; i++)
+            {
+                cmDecrement(factory, (uword)a);
+            }
+        }
+        else if (strcmp(verb, "pause") == 0)
+        {
+            cmUiSelectOnly(factory, type);
+            cmPauseJobs(NULL, NULL);
+        }
+        else if (strcmp(verb, "cancel") == 0)
+        {
+            cmUiSelectOnly(factory, type);
+            cmCancelJobs(NULL, NULL);
+        }
+        else if (strcmp(verb, "view") == 0)
+        {
+            svSelectShip(type);
+            curshipview = type;
+        }
+    }
+    cmDirtyShipInfo();
+}
+#endif /* __ANDROID__ */
