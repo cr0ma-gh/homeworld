@@ -34,8 +34,11 @@ final class FeOverlay extends View {
     private static final int C_CYAN      = 0xFF5FD3DE;
     private static final int C_LINE      = 0xFF2D6B74;
     private static final int C_FRAME     = 0xFF1E4A52;
-    private static final int C_PANEL     = 0xF2061016;
-    private static final int C_PANEL_SOFT= 0xE0061016;
+    /* opaque: the engine's own (enlarged) copy of a screen must never ghost through */
+    private static final int C_PANEL     = 0xFF061016;
+    private static final int C_PANEL_SOFT= C_PANEL;     /* label backings must match the panel */
+    /** Engine glyphs are enlarged by fontDrawScale (font.c); fontH arrives scaled. */
+    private static final float FONT_SCALE = 1.30f;
     private static final int C_CELL      = 0xFF0A161B;
     private static final int C_SEL_FILL  = 0xFF123A41;
 
@@ -50,6 +53,8 @@ final class FeOverlay extends View {
         boolean clip;              /* engine-drawn area cut out of our panels */
         boolean tight;             /* frame that only hugs one button */
         int textW;                 /* engine's own width of the label */
+        int screen;                /* index on the engine's screen stack */
+        final RectF band = new RectF(); /* where the engine prints a label */
     }
 
     private final float unit;
@@ -94,7 +99,16 @@ final class FeOverlay extends View {
             a.color = 0xFF000000 | e.optInt(7);
             a.text = e.optString(8).replace("&&", "\u0001").replace("&", "").replace('\u0001', '&');
             a.textW = e.optInt(9, 0);
+            a.screen = e.optInt(10, 0);
             if (a.r.width() <= 0 || a.r.height() <= 0) continue;
+            if (a.kind == 's') {
+                /* fontPrint(x, y0): the text sits at the top of its region */
+                float fh = a.fontH > 0 ? a.fontH : a.r.height();
+                int just = (a.state >> 4) & 3;
+                float tw = Math.max(a.textW, 1);
+                float x0 = just == 2 ? a.r.right - tw : just == 3 ? a.r.centerX() - tw / 2f : a.r.left;
+                a.band.set(x0, a.r.top, x0 + tw, a.r.top + fh);
+            }
             atoms.add(a);
             if (a.kind == 's') texts.add(a);
         }
@@ -104,7 +118,7 @@ final class FeOverlay extends View {
             if (a.kind == 'b' && (a.state & 4) != 0) {
                 boolean captioned = false;
                 for (Atom t : texts) {
-                    if (a.r.contains(t.r.centerX(), t.r.centerY())) { captioned = true; break; }
+                    if (t.screen == a.screen && a.r.contains(t.r.centerX(), t.r.centerY())) { captioned = true; break; }
                 }
                 if (!captioned) a.kind = 'h';
             }
@@ -116,13 +130,13 @@ final class FeOverlay extends View {
             if (a.kind != 'h') continue;
             a.clip = true;
             for (Atom b : buttons) {
-                if (RectF.intersects(a.r, b.r) && !b.r.contains(a.r)) { a.clip = false; break; }
+                if (b.screen == a.screen && RectF.intersects(a.r, b.r) && !b.r.contains(a.r)) { a.clip = false; break; }
             }
         }
         for (Atom a : atoms) {
             if (a.kind == 'p') {
                 for (Atom b : buttons) {      /* frame hugging one button: no second outline */
-                    if (a.r.contains(b.r) && a.r.width() * a.r.height() < 1.8f * b.r.width() * b.r.height()) {
+                    if (b.screen == a.screen && a.r.contains(b.r) && a.r.width() * a.r.height() < 1.8f * b.r.width() * b.r.height()) {
                         a.tight = true;
                         break;
                     }
@@ -131,13 +145,17 @@ final class FeOverlay extends View {
             if (a.kind != 's') continue;
             float cx = a.r.centerX(), cy = a.r.centerY();
             for (Atom b : buttons) {
-                if (b.r.contains(cx, cy)) { a.inButton = true; break; }
+                if (b.screen == a.screen && b.r.contains(cx, cy)) { a.inButton = true; break; }
             }
+            if (a.inButton) continue;
             for (Atom hl : atoms) {
-                if (hl.kind != 'h' || !hl.clip) continue;
+                if (hl.kind != 'h' || !hl.clip || hl.screen != a.screen) continue;
                 if (hl.r.contains(cx, cy)) { a.skip = true; break; }      /* the engine labels it */
-                if (RectF.intersects(hl.r, a.r)) a.overHole = true;
+                if (RectF.intersects(hl.r, a.band)) a.overHole = true;
             }
+            /* a label touching engine-drawn content (slider captions...) is
+               left to the engine: covering it would cover the control too */
+            if (a.overHole) a.skip = true;
         }
         invalidate();
     }
@@ -174,22 +192,40 @@ final class FeOverlay extends View {
         return pressX >= 0 && px.contains(pressX, pressY);
     }
 
-    @SuppressWarnings("deprecation")
     @Override protected void onDraw(Canvas c) {
         if (atoms.isEmpty()) return;
+        /* screen by screen, bottom of the stack first, so a pop-up and its
+           labels cover whatever lies under it */
+        int top = 0;
+        for (Atom a : atoms) top = Math.max(top, a.screen);
+        for (int s = 0; s <= top; s++) drawScreen(c, s);
+    }
+
+    private void clipHole(Canvas c, RectF logical) {
+        map(logical, tmp);
+        if (Build.VERSION.SDK_INT >= 26) c.clipOutRect(tmp);
+        else clipOutOld(c, tmp);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void clipOutOld(Canvas c, RectF r) {
+        c.clipRect(r, Region.Op.DIFFERENCE);
+    }
+
+    private void drawScreen(Canvas c, int screen) {
         float sy = getHeight() / logicalH;
         float radius = 6f * unit;
 
         /* panels and controls never cover what the engine draws itself */
         c.save();
         for (Atom a : atoms) {
-            if (a.kind != 'h' || !a.clip) continue;
-            map(a.r, tmp);
-            if (Build.VERSION.SDK_INT >= 26) c.clipOutRect(tmp);
-            else c.clipRect(tmp, Region.Op.DIFFERENCE);
+            if (a.screen != screen) continue;
+            if (a.kind == 'h' && a.clip) clipHole(c, a.r);
+            else if (a.kind == 's' && a.skip && a.overHole) clipHole(c, a.band);
         }
 
         for (Atom a : atoms) {
+            if (a.screen != screen) continue;
             map(a.r, tmp);
             switch (a.kind) {
                 case 'o':
@@ -266,71 +302,54 @@ final class FeOverlay extends View {
         }
         c.restore();
 
-        /* labels last, on top of everything */
+        /* labels last: every backing first, so no backing hides a neighbour's text */
         float sx = getWidth() / logicalW;
+        float pad = 2f * unit;
+        fill.setColor(C_PANEL);
         for (Atom a : atoms) {
-            if (a.kind != 's' || a.skip || a.text == null || a.text.isEmpty()) continue;
-            map(a.r, tmp);
+            if (a.screen != screen || a.kind != 's' || a.skip || a.inButton || a.text == null || a.text.isEmpty()) continue;
+            /* hide the engine's own (enlarged) copy of this label */
+            map(a.band, tmp);
+            RectF back = new RectF(tmp);
+            back.inset(-pad * 2f, -pad);
+            back.bottom += pad;
+            c.drawRect(back, fill);
+        }
+        for (Atom a : atoms) {
+            if (a.screen != screen || a.kind != 's' || a.skip || a.text == null || a.text.isEmpty()) continue;
+            Atom btn = a.inButton ? buttonAt(a.r.centerX(), a.r.centerY(), screen) : null;
             String[] lines = a.text.split("\n");
-            float size = Math.max(6f, Math.min(a.fontH > 0 ? a.fontH : a.r.height(), a.r.height() * 1.25f) * sy * 0.82f);
+            float lineLogical = (a.fontH > 0 ? a.fontH : a.r.height()) / FONT_SCALE;   /* engine line pitch */
+            float size = Math.max(6f, lineLogical * sy * 1.12f);
             text.setTextSize(size);
             float w = 0;
             for (String l : lines) w = Math.max(w, text.measureText(l));
-            Atom btn = a.inButton ? buttonAt(a.r.centerX(), a.r.centerY()) : null;
-            RectF area = tmp;
-            if (btn != null) {
-                area = new RectF();
-                map(btn.r, area);
-            }
-            float maxW = btn != null ? area.width() * 0.92f : Math.max(tmp.width(), 1f) * 1.08f;
+            map(a.band, tmp);
+            RectF area = new RectF();
+            map(btn != null ? btn.r : a.band, area);
+            float maxW = btn != null ? area.width() * 0.9f : Math.max(tmp.width(), a.r.width() * sx) * 1.05f;
             if (w > maxW) {
                 size *= maxW / w;
                 text.setTextSize(size);
-                w = maxW;
             }
             Paint.FontMetrics fm = text.getFontMetrics();
-            float lineH = (fm.descent - fm.ascent);
-            if (btn != null && lines.length > 1 && lineH * lines.length > area.height() * 0.9f) {
-                size *= area.height() * 0.9f / (lineH * lines.length);
-                text.setTextSize(size);
-                fm = text.getFontMetrics();
-                lineH = fm.descent - fm.ascent;
-                w = 0;
-                for (String l : lines) w = Math.max(w, text.measureText(l));
-            }
+            float pitch = lineLogical * sy;
             int just = btn != null ? 3 : (a.state >> 4) & 3;
-            float first;
-            if (btn != null) first = area.centerY() - lineH * lines.length / 2f - fm.ascent;
-            else if (lines.length == 1) first = tmp.centerY() - (fm.ascent + fm.descent) / 2f;
-            else first = tmp.top - fm.ascent;                 /* multi-line: flows down */
-            float blockBottom = first + fm.descent + lineH * (lines.length - 1);
             float cxText = btn != null ? area.centerX() : tmp.centerX();
-            float left = just == 2 ? tmp.right - w : just == 3 ? cxText - w / 2f : tmp.left;
-
-            if (btn == null && !a.overHole) {
-                /* hide the engine's own copy of this label, which may be wider */
-                float ew = a.textW * sx;
-                float eLeft = just == 2 ? tmp.right - ew : just == 3 ? tmp.centerX() - ew / 2f : tmp.left;
-                fill.setColor(C_PANEL);
-                float pad = 3f * unit;
-                RectF back = new RectF(Math.min(Math.min(left, eLeft), tmp.left) - pad,
-                                       Math.min(tmp.top, first + fm.ascent) - pad * 0.5f,
-                                       Math.max(Math.max(left + w, eLeft + ew), tmp.right) + pad,
-                                       Math.max(tmp.bottom, blockBottom) + pad * 0.5f);
-                c.drawRoundRect(back, pad, pad, fill);
-            }
+            map(a.r, area);
             text.setColor(btn != null ? ((btn.state & 2) != 0 ? C_DIM : C_BRIGHT) : readable(a.color));
             for (int i = 0; i < lines.length; i++) {
                 float lw = text.measureText(lines[i]);
-                float x = just == 2 ? tmp.right - lw : just == 3 ? cxText - lw / 2f : tmp.left;
-                c.drawText(lines[i], x, first + i * lineH, text);
+                float x = just == 2 ? area.right - lw : just == 3 ? cxText - lw / 2f : area.left;
+                float mid = tmp.top + pitch * (i + 0.5f);
+                c.drawText(lines[i], x, mid - (fm.ascent + fm.descent) / 2f, text);
             }
         }
     }
 
-    private Atom buttonAt(float x, float y) {
+    private Atom buttonAt(float x, float y, int screen) {
         for (Atom b : atoms) {
-            if ((b.kind == 'b' || b.kind == 't') && b.r.contains(x, y)) return b;
+            if (b.screen == screen && (b.kind == 'b' || b.kind == 't') && b.r.contains(x, y)) return b;
         }
         return null;
     }

@@ -9,8 +9,8 @@ android {
         applicationId 'org.homeworld.gok'
         minSdkVersion 21
         targetSdkVersion 34
-        versionCode 14
-        versionName '0.10.1'
+        versionCode 15
+        versionName '0.10.2'
         externalNativeBuild {
             cmake {
                 // ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES makes the NDK link the

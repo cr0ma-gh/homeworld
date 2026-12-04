@@ -2008,7 +2008,7 @@ void lmUiWrite(GokJson *j)
     udword bit;
     Node *walk;
 
-    gjf(j, "\"sel\":%d,\"carriers\":[", (int)lmCurrentSelect);
+    gjf(j, "\"sel\":%d,\"sv\":%d,\"carriers\":[", (int)lmCurrentSelect, (int)lmcurshipview);
     if (universe.curPlayerPtr && universe.curPlayerPtr->PlayerMothership)
     {
         gjf(j, "{\"i\":0,\"name\":");
@@ -2101,6 +2101,14 @@ void lmUiAction(const char *verb, int a, int b)
     else if (strcmp(verb, "launch") == 0)
     {
         lmUiLaunchType(a);
+    }
+    else if (strcmp(verb, "view") == 0)
+    {
+        if (a >= 0 && a < TOTAL_NUM_SHIPS)
+        {
+            svSelectShip((ShipType)a);
+            lmcurshipview = (ShipType)a;
+        }
     }
     else if (strcmp(verb, "auto") == 0)
     {

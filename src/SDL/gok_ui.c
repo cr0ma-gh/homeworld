@@ -18,6 +18,7 @@
 #include "ResearchGUI.h"
 #include "Globals.h"
 #include "avi.h"
+extern char psDirectory[80];             /* PlugScreen.c: non-empty while a plug screen (Sierra intro, credits) shows */
 #include "Types.h"
 #include "gok_ui.h"
 
@@ -125,12 +126,22 @@ void gokUiForceNone(void)
     gokUiPublish("{\"screen\":\"none\"}");
 }
 
+static bool32 gokUiHole = FALSE;      /* the native panel shows a 3D preview hole */
+
 void gokUiPerFrame(void)
 {
     GokJson *j = &gokUiJson;
     /* the tutorial points at the original screens' buttons: keep them */
     bool32 any = (cmActive || rmGUIActive || lmActive) && tutorial != TUTORIAL_ONLY;
-    bool32 fe  = !any && !aviIsPlaying && feStackIndex > 0 && feStack[feStackIndex].screen != NULL;
+    extern bool32 svUiOverride;
+    bool32 fe;
+    /* the 3D preview moves into the native panel's hole (build / launch) */
+    svUiOverride = gokUiHole && (cmActive || lmActive) && tutorial != TUTORIAL_ONLY;
+    {
+        extern void svUiRenderLate(void);
+        svUiRenderLate();                   /* 3D preview deferred by svShipViewRender this frame */
+    }
+    fe  = !any && !aviIsPlaying && psDirectory[0] == 0 && feStackIndex > 0 && feStack[feStackIndex].screen != NULL;
 
     /* refresh often while something is on screen, rarely otherwise */
     if (++gokUiFrame < ((any || fe) ? 3 : 15)) return;
@@ -190,6 +201,22 @@ static void gokUiRun(const char *action)
     char verb[32] = "";
     int a = 0, b = 0;
     if (sscanf(action, "%31s %d %d", verb, &a, &b) < 1) return;
+
+    if (strcmp(verb, "sv.rect") == 0)
+    {                                       /* 3D preview hole, in 1/10000 of the screen */
+        extern rectangle svUiRect;
+        int c = 0, d = 0;
+        if (sscanf(action, "%*s %d %d %d %d", &a, &b, &c, &d) == 4)
+        {
+            svUiRect.x0 = (sdword)((long)a * MAIN_WindowWidth / 10000);
+            svUiRect.y0 = (sdword)((long)b * MAIN_WindowHeight / 10000);
+            svUiRect.x1 = (sdword)((long)c * MAIN_WindowWidth / 10000);
+            svUiRect.y1 = (sdword)((long)d * MAIN_WindowHeight / 10000);
+            gokUiHole = (c > a && d > b);
+        }
+        else gokUiHole = FALSE;
+        return;
+    }
 
     if (strncmp(verb, "cm.", 3) == 0)
     {

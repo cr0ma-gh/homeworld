@@ -140,6 +140,32 @@ void svShipManeuverability(ShipStaticInfo *statinfo,char *name);
     Outputs     :
     Return      :
 ----------------------------------------------------------------------------*/
+#ifdef __ANDROID__
+/* Native (Android) manager panels cover the engine screen and leave a hole
+   for the 3D preview: the view is then drawn into that hole at the very end
+   of the frame (svUiRenderLate), on top of everything the engine drew. */
+bool32    svUiOverride = FALSE;
+rectangle svUiRect;
+static bool32       svUiLate = FALSE;     /* inside svUiRenderLate */
+static bool32       svUiPending = FALSE;
+static featom      *svUiAtom = NULL;
+static regionhandle svUiRegion = NULL;
+
+void svUiRenderLate(void)
+{
+    sdword wasPrim = primModeEnabled;
+    if (!svUiOverride || !svUiPending) return;
+    svUiPending = FALSE;
+    if (svUiRegion == NULL || svUiRegion != svShipViewRegion) return;
+    if (svUiRect.x1 - svUiRect.x0 < 8 || svUiRect.y1 - svUiRect.y0 < 8) return;
+    svUiLate = TRUE;
+    primModeSet2();
+    svShipViewRender(svUiAtom, svUiRegion);
+    svUiLate = FALSE;
+    if (!wasPrim) primModeClear2();
+}
+#endif
+
 void svDirtyShipView(void)
 {
     if (svShipViewRegion != NULL)
@@ -324,6 +350,22 @@ void svShipViewRender(featom* atom, regionhandle region)
     static real32 user_real_angle_offset      = 0.0f;
     
     rect = &region->rect;
+#ifdef __ANDROID__
+    if (svUiOverride && !svUiLate)
+    {                                       /* defer to the end of the frame */
+        svShipViewRegion = region;
+        svUiAtom = atom;
+        svUiRegion = region;
+        svUiPending = TRUE;
+        svDirtyShipView();
+        return;
+    }
+    if (svUiLate)
+    {
+        rect = &svUiRect;
+        resetRender = TRUE;                 /* no engine frame or captions: the panel has them */
+    }
+#endif
     viewRect.x0 = 0;
     viewRect.y0 = 0;
     viewRect.x1 = MAIN_WindowWidth  - 1;
@@ -464,11 +506,19 @@ void svShipViewRender(featom* atom, regionhandle region)
     {
         primRectSolid2(&viewRect, FEC_Background);
     }
+#ifdef __ANDROID__
+    else if (svUiLate)
+    {
+        primRectSolid2(&viewRect, colRGB(4, 12, 16));   /* the panel's backdrop colour */
+    }
+#endif
     primModeClear2();
 
     glEnable(GL_SCISSOR_TEST);
     glGetIntegerv(GL_SCISSOR_BOX, box);
-    glScissor(drawRect.x0, MAIN_WindowHeight - drawRect.y1, width, height);
+    /* the scissor box is in real pixels, like the viewport */
+    glScissor((GLint)(drawRect.x0 * factorX), (GLint)(viewPort[3] - drawRect.y1 * factorY),
+              (GLsizei)(width * factorX), (GLsizei)(height * factorY));
     glClear(GL_DEPTH_BUFFER_BIT);
     glDisable(GL_SCISSOR_TEST);
 

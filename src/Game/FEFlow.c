@@ -3563,6 +3563,7 @@ void feUiWrite(GokJson *j)
             if (atom->type == FA_BitmapButton) st |= 4;
             if (bitTest(atom->flags, FAF_ContentsVisible)) st |= 64;
             if (bitTest(atom->flags, FAF_BorderVisible)) st |= 128;
+            if (bitTest(atom->flags, FAF_Popup)) st |= 256;
             if (kind == 's')
             {
                 fonthandle save = fontMakeCurrent((fonthandle)atom->attribs);
@@ -3578,7 +3579,7 @@ void feUiWrite(GokJson *j)
                 (unsigned)((colRed(atom->contentColor) << 16) | (colGreen(atom->contentColor) << 8) |
                            colBlue(atom->contentColor)));
             gjs(j, txt);
-            gjf(j, ",%d]", (int)tw);
+            gjf(j, ",%d,%d]", (int)tw, (int)s);
             first = FALSE;
         }
     }

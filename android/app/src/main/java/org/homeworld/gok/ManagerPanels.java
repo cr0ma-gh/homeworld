@@ -54,7 +54,7 @@ final class ManagerPanels {
     private static final int C_AMBER     = 0xFFE0A93B;
     private static final int C_GREEN     = 0xFF4CCB5A;
     private static final int C_GREEN_INK = 0xFF04120A;
-    private static final int C_BACKDROP  = 0xF5030810;
+    private static final int C_BACKDROP  = 0xFF030810;   /* opaque: the engine screen must not ghost */
 
     private final Context ctx;
     private final ViewGroup parent;
@@ -62,6 +62,9 @@ final class ManagerPanels {
     private final float unit;            /* px per design dp */
 
     private FrameLayout root;            /* full-screen, swallows touches */
+    private FrameLayout hole;            /* see-through window for the engine's 3D ship preview */
+    private String holeKey = "";
+    private int launchView = -1;
     private TextView title;
     private TextView ruText;
     private LinearLayout sources;        /* factory / carrier chips */
@@ -252,7 +255,25 @@ final class ManagerPanels {
 
     private void ensureRoot() {
         if (root != null) return;
-        root = new FrameLayout(ctx);
+        root = new FrameLayout(ctx) {
+            private final android.graphics.Paint edge = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.RectF hr = new android.graphics.RectF();
+
+            @Override public void draw(android.graphics.Canvas c) {
+                if (!holeRect(this, hr)) { super.draw(c); return; }
+                /* everything (backdrop, panels) is cut out where the ship is drawn */
+                c.save();
+                if (android.os.Build.VERSION.SDK_INT >= 26) c.clipOutRect(hr);
+                else clipOutOld(c, hr);
+                super.draw(c);
+                c.restore();
+                edge.setStyle(android.graphics.Paint.Style.STROKE);
+                edge.setStrokeWidth(Math.max(1f, unit));
+                edge.setColor(C_FRAME);
+                c.drawRoundRect(hr, dp(6), dp(6), edge);
+            }
+        };
+        root.setWillNotDraw(false);
         root.setBackgroundColor(C_BACKDROP);
         root.setClickable(true);                 /* nothing reaches the game */
         root.setVisibility(View.GONE);
@@ -302,6 +323,53 @@ final class ManagerPanels {
         root.addView(body, bl);
     }
 
+    @SuppressWarnings("deprecation")
+    private static void clipOutOld(android.graphics.Canvas c, android.graphics.RectF r) {
+        c.clipRect(r, android.graphics.Region.Op.DIFFERENCE);
+    }
+
+    /** The preview hole in root coordinates; false when there is none. */
+    private boolean holeRect(View rootView, android.graphics.RectF out) {
+        if (hole == null || hole.getParent() == null || !hole.isShown() || hole.getWidth() <= 0) return false;
+        int[] a = new int[2], b = new int[2];
+        hole.getLocationInWindow(a);
+        rootView.getLocationInWindow(b);
+        float x = a[0] - b[0], y = a[1] - b[1];
+        out.set(x, y, x + hole.getWidth(), y + hole.getHeight());
+        return true;
+    }
+
+    /** A transparent box the engine draws the rotating ship into. */
+    private FrameLayout makeHole() {
+        final FrameLayout h = new FrameLayout(ctx);
+        h.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                sendHole();
+            }
+        });
+        hole = h;
+        return h;
+    }
+
+    /** Tell the engine where the hole is, in 1/10000 of the screen. */
+    private void sendHole() {
+        android.graphics.RectF r = new android.graphics.RectF();
+        String key;
+        if (root != null && root.getWidth() > 0 && holeRect(root, r)) {
+            float w = root.getWidth(), h = root.getHeight();
+            float inset = dp(2);
+            key = String.format(Locale.US, "sv.rect %d %d %d %d",
+                (int) ((r.left + inset) * 10000f / w), (int) ((r.top + inset) * 10000f / h),
+                (int) ((r.right - inset) * 10000f / w), (int) ((r.bottom - inset) * 10000f / h));
+        } else {
+            key = "sv.rect 0 0 0 0";
+        }
+        if (root != null) root.invalidate();
+        if (key.equals(holeKey)) return;
+        holeKey = key;
+        send(key);
+    }
+
     private String prefix() {
         if ("build".equals(screen)) return "cm";
         if ("research".equals(screen)) return "rm";
@@ -327,9 +395,13 @@ final class ManagerPanels {
             buildRows.clear(); labRows.clear(); techRows.clear(); launchRows.clear();
             detailIndex = -1;
             infoTech = -1;
+            launchView = -1;
+            hole = null;
+            holeKey = "";
             if ("build".equals(scr)) createBuild();
             else if ("research".equals(scr)) createResearch();
             else if ("launch".equals(scr)) createLaunch();
+            if (hole == null) sendHole();
             root.setVisibility(isManager() ? View.VISIBLE : View.GONE);
             if (isManager()) root.bringToFront();
             if ("fe".equals(scr)) {
@@ -486,15 +558,16 @@ final class ManagerPanels {
         rl.leftMargin = dp(14);
         cols.addView(right, rl);
 
-        right.addView(heading("Selected"));
-        detailName = text("Tap a ship", 20, C_BRIGHT, true);
+        detailName = text("Tap a ship", 18, C_BRIGHT, true);
         detailName.setPadding(dp(4), 0, dp(4), 0);
         right.addView(detailName);
-        detailInfo = text("", 14, C_MUTED, false);
+        detailInfo = text("", 13, C_MUTED, false);
         detailInfo.setSingleLine(false);
-        detailInfo.setMaxLines(4);
-        detailInfo.setPadding(dp(4), dp(8), dp(4), 0);
+        detailInfo.setMaxLines(2);
+        detailInfo.setPadding(dp(4), dp(2), dp(4), dp(6));
         right.addView(detailInfo);
+        /* the engine's rotating 3D model shows through this box */
+        right.addView(makeHole(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout acts = new LinearLayout(ctx);
         acts.setOrientation(LinearLayout.HORIZONTAL);
@@ -507,14 +580,11 @@ final class ManagerPanels {
         cl.leftMargin = dp(8);
         acts.addView(detailCancel, cl);
         LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        al.topMargin = dp(12);
+        al.topMargin = dp(8);
         right.addView(acts, al);
 
-        View spacer = new View(ctx);
-        right.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
-
         buildTotal = text("", 14, C_MUTED, false);
-        buildTotal.setPadding(dp(4), 0, dp(4), dp(8));
+        buildTotal.setPadding(dp(4), dp(6), dp(4), dp(6));
         right.addView(buildTotal);
         buildGo = button("BUILD", 1, new Runnable() { @Override public void run() { send("cm.build"); } });
         buildGo.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(18));
@@ -804,6 +874,8 @@ final class ManagerPanels {
     /*  Launch manager                                                     */
     /* ------------------------------------------------------------------ */
 
+    private TextView launchName;
+
     private final class LaunchRow {
         final LinearLayout box;
         final TextView name, count;
@@ -822,12 +894,15 @@ final class ManagerPanels {
             box.addView(count, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.MATCH_PARENT));
             TextView go = button("LAUNCH", 0, new Runnable() { @Override public void run() { send("lm.launch " + type); } });
             box.addView(go, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+            onTap(box, new Runnable() { @Override public void run() { send("lm.view " + type); } });
         }
 
         void update(JSONObject s) {
             type = s.optInt("t");
             name.setText(s.optString("name"));
             count.setText("×" + s.optInt("n"));
+            box.setBackground(type == launchView ? bg(C_SEL_FILL, C_CYAN, 8) : bg(C_CELL, C_FRAME, 8));
+            if (type == launchView) launchName.setText(s.optString("name"));
         }
     }
 
@@ -850,7 +925,11 @@ final class ManagerPanels {
         rl.leftMargin = dp(14);
         cols.addView(right, rl);
 
-        right.addView(heading("Hangar"));
+        launchName = text("", 16, C_BRIGHT, true);
+        launchName.setPadding(dp(4), 0, dp(4), dp(6));
+        right.addView(launchName);
+        right.addView(makeHole(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
         fighterBar = new Bar(ctx);
         corvetteBar = new Bar(ctx);
         addCapacity(right, "Fighters", fighterBar);
@@ -861,11 +940,9 @@ final class ManagerPanels {
         autoToggle.setPadding(dp(12), 0, dp(12), 0);
         onTap(autoToggle, new Runnable() { @Override public void run() { send("lm.auto " + (autoOn ? 0 : 1)); } });
         LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        al.topMargin = dp(16);
+        al.topMargin = dp(8);
+        al.bottomMargin = dp(8);
         right.addView(autoToggle, al);
-
-        View spacer = new View(ctx);
-        right.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
         TextView all = button("LAUNCH ALL", 1, new Runnable() { @Override public void run() { send("lm.all"); } });
         all.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(18));
         right.addView(all, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
@@ -892,6 +969,8 @@ final class ManagerPanels {
         setCapacity(fighterBar, "Fighters", o.optInt("fUsed"), o.optInt("fMax"));
         setCapacity(corvetteBar, "Corvettes", o.optInt("cUsed"), o.optInt("cMax"));
         autoOn = o.optInt("auto") != 0;
+        launchView = o.optInt("sv", -1);
+        if (launchName != null) launchName.setText("");
         autoToggle.setText((autoOn ? "☑  " : "☐  ") + "Launch new ships automatically");
         autoToggle.setBackground(autoOn ? bg(C_SEL_FILL, C_CYAN, 8) : bg(C_CELL, C_FRAME, 8));
 
