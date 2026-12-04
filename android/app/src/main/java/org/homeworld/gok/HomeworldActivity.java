@@ -96,6 +96,7 @@ public class HomeworldActivity extends SDLActivity {
     public native void nativeCommand(int cmd);
     public native void nativeSetCursorOnly(boolean on);
     public native void nativeCursorButton(int btn, boolean down);
+    public native void nativeSetFxLevel(int level);
     public native boolean nativeIsInMenu();
     public native String nativeGetHudState();
 
@@ -128,6 +129,8 @@ public class HomeworldActivity extends SDLActivity {
     private boolean hintShown = false;
     private boolean cursorOnly = false;      /* finger moves the cursor only (saved) */
     private boolean lmbHeld = false;
+    /* Post-processing: 0 classic, 1 remastered, 2 remastered + bloom (saved) */
+    private int fxLevel = 2;
 
     /* Keys held down by the HUD, released when it hides or the app pauses so
        nothing stays stuck. Main thread only. */
@@ -199,6 +202,8 @@ public class HomeworldActivity extends SDLActivity {
         /* The native modes can outlive a re-created Activity: resync them. */
         try { nativeSetTapMode(tapMode); } catch (Throwable ignored) { }
         try { nativeSetCursorOnly(cursorOnly); } catch (Throwable ignored) { }
+        fxLevel = getSharedPreferences("hud", MODE_PRIVATE).getInt("fxLevel", 2);
+        try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
 
         acquireMulticastLock();
     }
@@ -443,7 +448,7 @@ public class HomeworldActivity extends SDLActivity {
         FrameLayout emblem = cell(R.drawable.ic_v2_emblem, C_CYAN, 38, "Game menu", keyClick(SDLK_ESCAPE));
         emblem.setBackground(panelBg(C_PANEL, C_FRAME, 12));
         emblem.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override public boolean onLongClick(View v) { showHint(); return true; }
+            @Override public boolean onLongClick(View v) { showOptions(v); return true; }
         });
         hud.addView(emblem, at(dp(56), dp(56), Gravity.TOP | Gravity.LEFT, dp(12), dp(12)));
         gameViews.add(emblem);
@@ -533,6 +538,34 @@ public class HomeworldActivity extends SDLActivity {
             Gravity.TOP | Gravity.LEFT, dp(12), dp(220)));
         gameViews.add(tac);
         styleTactics();
+    }
+
+    /** Long press on the emblem: graphics level and the gesture help. */
+    private void showOptions(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        String[] names = { "Graphics: classic", "Graphics: remastered", "Graphics: remastered + bloom" };
+        for (int i = 0; i < 3; i++) {
+            menu.getMenu().add(1, 100 + i, i, names[i]).setCheckable(true).setChecked(fxLevel == i);
+        }
+        menu.getMenu().setGroupCheckable(1, true, true);
+        menu.getMenu().add(2, 200, 3, "Gesture help");
+        menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
+            @Override public boolean onMenuItemClick(android.view.MenuItem item) {
+                int id = item.getItemId();
+                if (id == 200) {
+                    showHint();
+                } else if (id >= 100 && id <= 102) {
+                    fxLevel = id - 100;
+                    try { nativeSetFxLevel(fxLevel); } catch (Throwable ignored) { }
+                    getSharedPreferences("hud", MODE_PRIVATE).edit().putInt("fxLevel", fxLevel).apply();
+                }
+                return true;
+            }
+        });
+        menu.setOnDismissListener(new PopupMenu.OnDismissListener() {
+            @Override public void onDismiss(PopupMenu m) { applyImmersiveFlags(); }
+        });
+        menu.show();
     }
 
     private void setCursorOnly(boolean on) {

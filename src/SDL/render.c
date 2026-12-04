@@ -4707,6 +4707,10 @@ void rndFlush(void)
        and the cursor stays hidden until the next "normal" frame. Drawing here,
        just before the swap, guarantees the user always sees a cursor on a touch
        build regardless of which path produced the frame. */
+    {
+        extern void gokFxApply(void);
+        gokFxApply();         /* remastered post-processing, before the cursor */
+    }
     mouseDraw();
     {
         extern void gokTouchPerFrame(void);
