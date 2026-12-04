@@ -1365,3 +1365,46 @@ void cpColorsAddToPreviousList(color base, color stripe)
     colPreviousColors[0].detail = stripe;
 }
 
+
+#ifdef __ANDROID__
+/*-----------------------------------------------------------------------------
+    Native (Android) colour picker: the current colours for the snapshot,
+    and a colour chosen on the native hue/saturation pad.
+-----------------------------------------------------------------------------*/
+#include "gok_ui.h"
+
+static int cpUiRgb(color c) { return (colRed(c) << 16) | (colGreen(c) << 8) | colBlue(c); }
+
+void cpUiWrite(GokJson *j)
+{
+    sdword i;
+    bool32 first = TRUE;
+    gjf(j, ",\"cp\":{\"mode\":%d,\"base\":%d,\"stripe\":%d,\"prev\":[", cpColorMode ? 1 : 0,
+        cpUiRgb(colRGB(cpBaseRed, cpBaseGreen, cpBaseBlue)),
+        cpUiRgb(colRGB(cpStripeRed, cpStripeGreen, cpStripeBlue)));
+    for (i = 0; i < CP_NumberPreviousColors; i++)
+    {
+        gjf(j, "%s[%d,%d,%d]", first ? "" : ",", colPreviousColors[i].base != colBlack ? 1 : 0,
+            cpUiRgb(colPreviousColors[i].base), cpUiRgb(colPreviousColors[i].detail));
+        first = FALSE;
+    }
+    gjf(j, "]}");
+}
+
+void cpUiSet(int stripe, int rgb)
+{
+    color c = colRGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+    color base = colRGB(cpBaseRed, cpBaseGreen, cpBaseBlue);
+    color str = colRGB(cpStripeRed, cpStripeGreen, cpStripeBlue);
+    color *buffer;
+    if (stripe) cpColorsUpdate(base, c);
+    else cpColorsUpdate(c, str);
+    cpColorsPicked = TRUE;
+    buffer = cpValueTextureGradientCreate();
+    cpValueTextureCreate();
+    trRGBTextureUpdate(cpValueTexture, buffer, CP_ValueTextureWidth, CP_ValueTextureHeight);
+    memFree(buffer);
+    cpPreviewTexturePrepare();
+    cpDirtyPreviewImage();
+}
+#endif

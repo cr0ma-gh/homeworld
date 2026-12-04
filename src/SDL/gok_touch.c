@@ -45,6 +45,8 @@
 #include "Select.h"
 #include "SoundEvent.h"
 #include "Universe.h"
+#include "NIS.h"
+#include "Subtitle.h"
 #include "gok_ui.h"
 
 extern void gokCameraPanScreen(float dxPixels, float dyPixels);  /* CameraCommand.c */
@@ -630,7 +632,7 @@ void gokTouchEvent(const SDL_Event *ev)
     Format: inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|summary
 -----------------------------------------------------------------------------*/
 static SDL_mutex *gokHudLock = NULL;
-static char       gokHudText[512] = "1|0|0|0|0|0|0|-1|-1|";
+static char       gokHudText[1024] = "1|0|0|0|0|0|0|-1|-1|0||";
 static int        gokHudFrame = 0;
 
 /* Game strings are Latin-1 (accented French/German/Italian names); JNI's
@@ -730,10 +732,35 @@ static void gokHudBuild(void)
         }
     }
 
-    snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%s",
-             inMenu, universePause ? 1 : 0,
-             (!inMenu && piePointSpecMode != PSM_Idle) ? 1 : 0,
-             numSel, healthPct, ru, groups, tactics, formation, summary);
+    /* cinematic (letterbox) and the Fleet Command subtitle shown natively */
+    {
+        bool32 cinema = nisIsRunning || nisFullyScissored || nisScissorFade > 0.0f;
+        char sub[400];
+        size_t sl = 0;
+        subregion *sr = &subRegion[STR_LetterboxBar];
+        sub[0] = '\0';
+        if (!cinema && sr->bEnabled)
+        {
+            sdword c;
+            for (c = 0; c < sr->cardIndex && sl + 2 < sizeof(sub); c++)
+            {
+                const char *t = sr->card[c].text;
+                if (t == NULL) continue;
+                if (sl > 0) sub[sl++] = ' ';
+                for (; *t && sl + 1 < sizeof(sub); t++)
+                {
+                    char ch = *t;
+                    if (ch == '|' || ch == '\n' || ch == '\r') ch = ' ';
+                    sub[sl++] = ch;
+                }
+            }
+            sub[sl] = '\0';
+        }
+        snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s",
+                 inMenu, universePause ? 1 : 0,
+                 (!inMenu && piePointSpecMode != PSM_Idle) ? 1 : 0,
+                 numSel, healthPct, ru, groups, tactics, formation, cinema ? 1 : 0, sub, summary);
+    }
 
     if (gokHudLock == NULL) gokHudLock = SDL_CreateMutex();
     if (gokHudLock != NULL && SDL_LockMutex(gokHudLock) == 0)

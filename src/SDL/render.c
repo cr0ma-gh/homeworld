@@ -3930,6 +3930,12 @@ DEFINE_TASK(rndRenderTask)
             {                                           //if this is the subtitle region
                 tutDrawTextPointers(&subRegion[STR_LetterboxBar].rect);//draw any active pointers there may be
             }
+#ifdef __ANDROID__
+            /* outside cinematics the Fleet Command line is shown by the native
+               HUD: still run it (cards time out there), but draw nothing */
+            bool32 gokQuiet = index == STR_LetterboxBar && !nisIsRunning && !nisFullyScissored
+                              && nisScissorFade <= 0.0f;
+#endif
             if (subRegion[index].bEnabled && subRegion[index].cardIndex > 0)
             {
                 if (index == STR_NIS)
@@ -3940,7 +3946,13 @@ DEFINE_TASK(rndRenderTask)
                 {
                     subTimeElapsed = &universe.totaltimeelapsed;
                 }
+#ifdef __ANDROID__
+                if (gokQuiet) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+#endif
                 subTitlesDraw(&subRegion[index]);
+#ifdef __ANDROID__
+                if (gokQuiet) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#endif
             }
         }
 

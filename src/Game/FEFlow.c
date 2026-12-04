@@ -3590,7 +3590,7 @@ static void feUiListItemText(listwindowhandle lw, listitemhandle item, char *out
 void feUiWrite(GokJson *j)
 {
     sdword s, a, first_s = 1;
-    bool32 first = TRUE;
+    bool32 first = TRUE, colourPicker = FALSE;
     static char item[256];
 
     /* only screens above the last engine-drawn one are replaced */
@@ -3705,9 +3705,15 @@ void feUiWrite(GokJson *j)
             }
             gjf(j, "]");
             first = FALSE;
+            if (atom->name != NULL && strcmp(atom->name, "CP_HueSaturation") == 0) colourPicker = TRUE;
         }
     }
     gjf(j, "]");
+    if (colourPicker)
+    {
+        extern void cpUiWrite(GokJson *j);
+        cpUiWrite(j);
+    }
 }
 
 /* Find an atom of the replaced screens by the id feUiWrite gave it. */

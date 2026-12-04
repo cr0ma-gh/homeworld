@@ -126,7 +126,8 @@ public class HomeworldActivity extends SDLActivity {
 
     /* HUD state */
     private String lastHud = null;
-    private boolean inMenu = true, moveMode = false, paused = false;
+    private boolean inMenu = true, moveMode = false, paused = false, cinema = false;
+    private TextView subtitleView;
     private int groupMask = 0, activeGroup = 0, tapMode = TAP_NORMAL;
     private int tactics = -1, formation = -1;
     private boolean hintShown = false;
@@ -439,6 +440,7 @@ public class HomeworldActivity extends SDLActivity {
         buildCommandGrid();
         buildClickPad();
         buildHint();
+        buildSubtitle();
         buildMoveMode();
     }
 
@@ -745,6 +747,8 @@ public class HomeworldActivity extends SDLActivity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(8), dp(4), dp(8), dp(6));
+        col.setBackground(panelBg(0xCC061016, C_FRAME, 10));
 
         CameraDisc disc = new CameraDisc(this);
         disc.setContentDescription("Sensors manager");
@@ -757,7 +761,7 @@ public class HomeworldActivity extends SDLActivity {
         for (int i = 1; i <= 10; i++) {
             final int n = i;
             final int key = '0' + (n % 10);
-            final TextView b = label(String.valueOf(n), 20, C_DIM, true);
+            final TextView b = label(String.valueOf(n), 17, C_DIM, true);
             b.setGravity(Gravity.CENTER);
             b.setClickable(true);
             b.setLongClickable(true);
@@ -778,7 +782,7 @@ public class HomeworldActivity extends SDLActivity {
                     return true;
                 }
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(26), dp(44));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(40));
             if (i > 1) lp.leftMargin = dp(3);
             row.addView(b, lp);
             groupButtons.add(b);
@@ -810,7 +814,7 @@ public class HomeworldActivity extends SDLActivity {
                 b.setBackground(panelBg(0x2E5FD3DE, C_CYAN, 6));
                 b.setTextColor(C_BRIGHT);
             } else {
-                b.setBackground(null);
+                b.setBackground(panelBg(0x66101C22, 0x55FFFFFF & C_FRAME, 6));
                 b.setTextColor(C_DIM);
             }
         }
@@ -881,6 +885,23 @@ public class HomeworldActivity extends SDLActivity {
         hintPill = t;
         hud.addView(t, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(56)));
+        t.setVisibility(View.GONE);
+    }
+
+    /** Mission subtitles / fleet-command speech, drawn natively below the top
+        HUD row (the engine's letterbox bar is suppressed outside cinematics). */
+    private void buildSubtitle() {
+        TextView t = label("", 14, C_BRIGHT, false);
+        t.setGravity(Gravity.CENTER);
+        t.setMaxLines(4);
+        t.setPadding(dp(16), dp(8), dp(16), dp(8));
+        t.setBackground(panelBg(0xD9061016, C_FRAME, 8));
+        t.setShadowLayer(dp(2), 0, dp(1), 0xFF000000);
+        FrameLayout.LayoutParams lp = at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(64));
+        t.setMaxWidth(dp(560));
+        subtitleView = t;
+        hud.addView(t, lp);
         t.setVisibility(View.GONE);
     }
 
@@ -1009,8 +1030,8 @@ public class HomeworldActivity extends SDLActivity {
         if (s == null || s.equals(lastHud)) return;
         lastHud = s;
 
-        /* inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|tactics|formation|summary */
-        String[] f = s.split("\\|", 10);
+        /* inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|tactics|formation|cinema|subtitle|summary */
+        String[] f = s.split("\\|", 12);
         if (f.length < 9) return;
         boolean wasMenu = inMenu, wasMove = moveMode;
         inMenu   = !"0".equals(f[0]);
@@ -1022,7 +1043,11 @@ public class HomeworldActivity extends SDLActivity {
         int groups = parse(f[6]);
         int tac    = parse(f[7]);
         int form   = parse(f[8]);
-        String summary = f.length > 9 ? f[9] : "";
+        cinema = f.length > 9 && "1".equals(f[9]);
+        String sub = f.length > 10 ? f[10].trim() : "";
+        String summary = f.length > 11 ? f[11] : "";
+        if (!sub.contentEquals(subtitleView.getText())) subtitleView.setText(sub);
+        subtitleView.setTag(sub.isEmpty() ? null : Boolean.TRUE);
 
         if (inMenu && !wasMenu) releaseHeldKeys();
         if (moveMode && !wasMove) { altitudeSlider.reset(); revealHud(); }
@@ -1112,11 +1137,12 @@ public class HomeworldActivity extends SDLActivity {
 
     private void applyVisibility() {
         if (hud == null) return;
-        if (inMenu) {
+        if (inMenu || cinema) {
             hud.setVisibility(View.GONE);
             return;
         }
         hud.setVisibility(hudHidden ? View.INVISIBLE : View.VISIBLE);
+        subtitleView.setVisibility(subtitleView.getTag() != null && !hudHidden ? View.VISIBLE : View.GONE);
         int game = moveMode ? View.GONE : View.VISIBLE;
         int move = moveMode ? View.VISIBLE : View.GONE;
         for (View v : gameViews) v.setVisibility(game);

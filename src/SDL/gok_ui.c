@@ -395,6 +395,13 @@ static void gokUiRun(const char *action)
             return;
         }
         if (strcmp(verb, "fe.mirrors") == 0) { gokMirrorN = 0; return; }
+        if (strcmp(verb, "fe.color") == 0)
+        {                                   /* stripe(0/1) rgb: native colour picker */
+            extern void cpUiSet(int stripe, int rgb);
+            if (sscanf(action, "%*s %d %d", &a, &b) == 2) cpUiSet(a, b);
+            gokUiFrame = 1000;
+            return;
+        }
         if (strcmp(verb, "fe.mouse") == 0)
         {                                   /* id action fx fy, 1/10000 of the region */
             int c = 0, d = 0;

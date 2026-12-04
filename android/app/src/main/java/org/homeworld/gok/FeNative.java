@@ -2,10 +2,15 @@ package org.homeworld.gok;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Rect;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -19,12 +24,10 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewTreeObserver;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -40,40 +43,41 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 
 /**
  * Native front-end menus.
  *
  * The engine still runs its own menu screens (all the game logic lives in
  * their callbacks), but nothing of their look is kept: every screen is laid
- * out again here for a phone, from what its controls are (buttons, check
- * boxes, radio groups, sliders, lists, text fields) and which label belongs
- * to which control. Taps become real clicks on the engine control, sliders,
- * lists and text fields are set directly (gok_ui.c / FEFlow.c feUiAction).
+ * out again here, from what its controls are (buttons, check boxes, radio
+ * groups, sliders, lists, text fields) and which label belongs to which
+ * control. Taps become real clicks on the engine control; sliders, lists,
+ * text fields and the team colours are set directly (FEFlow.c feUiAction,
+ * ColPick.c cpUiSet).
  *
- * Layout: header (title + section tabs), the screen's groups as cards in
- * columns, a bottom action bar. Pop-ups become centred dialogs. The few
- * views only the engine can draw (colour pickers, previews) are shown live
- * inside a card: the engine re-draws them scaled into that box.
+ * Look: space backdrop with a slowly turning Kharak, the main menu as a
+ * "GAME MENU" window on the right, every other screen as a framed window
+ * (title bar, section tabs, "SECTION//" groups of label / control rows,
+ * cancel and accept at the bottom). Pop-ups are smaller windows.
  */
 final class FeNative extends FrameLayout {
 
     interface Sender { void send(String action); }
 
-    private static final int C_TEXT      = 0xFFCFE7EA;
-    private static final int C_BRIGHT    = 0xFFF2F6F7;
-    private static final int C_MUTED     = 0xFF8FA9AE;
-    private static final int C_DIM       = 0xFF5D7378;
-    private static final int C_CYAN      = 0xFF5FD3DE;
-    private static final int C_FRAME     = 0xFF1E4A52;
-    private static final int C_BG        = 0xFF030A0E;
-    private static final int C_BAR       = 0xFF061218;
-    private static final int C_CARD      = 0xFF08161C;
-    private static final int C_CELL      = 0xFF0C1E25;
-    private static final int C_SEL_FILL  = 0xFF123A41;
-    private static final int C_GREEN     = 0xFF4CCB5A;
-    private static final int C_GREEN_INK = 0xFF04120A;
-    private static final int C_SCRIM     = 0xB3000000;
+    static final int C_HEAD      = 0xFFD5E0E2;
+    static final int C_TEXT      = 0xFFC3CFD1;
+    static final int C_MUTED     = 0xFF8C9DA1;
+    static final int C_DIM       = 0xFF5F7074;
+    static final int C_LINE      = 0xFF8FA2A6;
+    static final int C_LINE_DIM  = 0xFF34464B;
+    static final int C_WIN       = 0xF2060C10;
+    static final int C_CELL      = 0xFF24505A;
+    static final int C_CELL_HI   = 0xFF3B7C89;
+    static final int C_CELL_DARK = 0xFF0C181D;
+    static final int C_RUST      = 0xFF8E2C10;
+    static final int C_RUST_HI   = 0xFFB23A16;
+    static final int C_SCRIM     = 0x8C000000;
 
     /** One engine control, in the engine's logical pixels. */
     private static final class El {
@@ -84,7 +88,6 @@ final class FeNative extends FrameLayout {
         String name = "", text = "";
         List<String> items;
         boolean used;
-        /* associations */
         String caption = "", minLabel = "", maxLabel = "";
         El minus, plus;               /* stepper arrows around a value */
         boolean checked() { return (st & 1) != 0; }
@@ -98,7 +101,6 @@ final class FeNative extends FrameLayout {
         final RectF r = new RectF();
         String heading = "";
         final List<El> items = new ArrayList<El>();
-        boolean loose;
     }
 
     private interface Binder { void bind(El e); }
@@ -107,22 +109,28 @@ final class FeNative extends FrameLayout {
     private final Sender sender;
     private String structKey = "";
     private final Map<Integer, Binder> binders = new HashMap<Integer, Binder>();
-    private final List<LiveView> lives = new ArrayList<LiveView>();
-    private final Map<Integer, String> mirrorSent = new HashMap<Integer, String>();
     private float logicalW = 1, logicalH = 1;
     private boolean game;
-    private final Typeface condensed = Typeface.create("sans-serif-condensed", Typeface.BOLD);
-    private final Typeface regular = Typeface.create("sans-serif", Typeface.NORMAL);
+    private final Typeface condensed = Typeface.create("sans-serif-condensed", Typeface.NORMAL);
+    private final Typeface condensedBold = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+
+    /* team colours (colour picker screens) */
+    private int cpMode, cpBase = 0xFF6303, cpStripe = 0xFFFFFF;
+    private final int[][] cpPrev = new int[5][3];
+    private final List<View> cpViews = new ArrayList<View>();
+
+    private final Backdrop backdrop;
+    private final FrameLayout layer;
 
     FeNative(Context c, float unit, Sender sender) {
         super(c);
         this.unit = unit;
         this.sender = sender;
         setClickable(true);                       /* the engine menus never see a touch */
-        setWillNotDraw(false);
-        getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
-            @Override public boolean onPreDraw() { syncMirrors(); return true; }
-        });
+        backdrop = new Backdrop(c);
+        addView(backdrop, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        layer = new FrameLayout(c);
+        addView(layer, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
     }
 
     private int dp(float v) { return Math.round(v * unit); }
@@ -134,15 +142,11 @@ final class FeNative extends FrameLayout {
     /* ------------------------------------------------------------------ */
 
     void clear() {
-        if (getChildCount() == 0 && structKey.isEmpty()) return;
-        removeAllViews();
+        if (structKey.isEmpty()) return;
+        layer.removeAllViews();
         binders.clear();
-        lives.clear();
+        cpViews.clear();
         structKey = "";
-        if (!mirrorSent.isEmpty()) {
-            mirrorSent.clear();
-            send("fe.mirrors 0");
-        }
         hideKeyboard();
     }
 
@@ -186,7 +190,20 @@ final class FeNative extends FrameLayout {
             els.add(a);
             key.append(';').append(a.id).append(a.k);
             if (a.k == 's') key.append(a.text.hashCode());
-            if (a.k == 'u') key.append(a.text.isEmpty() ? '0' : '1');   /* view or value: decided by text */
+            if (a.k == 'u') key.append(a.text.isEmpty() ? '0' : '1');   /* value or nothing: decided by text */
+        }
+        JSONObject cp = o.optJSONObject("cp");
+        if (cp != null) {
+            cpMode = cp.optInt("mode");
+            cpBase = cp.optInt("base");
+            cpStripe = cp.optInt("stripe");
+            JSONArray prev = cp.optJSONArray("prev");
+            for (int i = 0; i < 5; i++) {
+                JSONArray p = prev != null ? prev.optJSONArray(i) : null;
+                cpPrev[i][0] = p != null ? p.optInt(0) : 0;
+                cpPrev[i][1] = p != null ? p.optInt(1) : 0;
+                cpPrev[i][2] = p != null ? p.optInt(2) : 0;
+            }
         }
         if (screens.isEmpty()) { clear(); return; }
 
@@ -199,6 +216,7 @@ final class FeNative extends FrameLayout {
             Binder b = binders.get(e.id);
             if (b != null) b.bind(e);
         }
+        for (View v : cpViews) v.invalidate();
     }
 
     private static String clean(String s) {
@@ -210,19 +228,17 @@ final class FeNative extends FrameLayout {
     /*  Building                                                          */
     /* ------------------------------------------------------------------ */
 
+    private final List<El> doneRadios = new ArrayList<El>();
+
     private void rebuild(List<int[]> screens, List<El> els) {
         doneRadios.clear();
-        removeAllViews();
+        layer.removeAllViews();
         binders.clear();
-        lives.clear();
-        if (!mirrorSent.isEmpty()) {
-            mirrorSent.clear();
-            send("fe.mirrors 0");
-        }
+        cpViews.clear();
         hideKeyboard();
 
-        /* the top-most full screen is a page, anything above it a dialog;
-           over a running game everything is a dialog */
+        /* the top-most full screen is the page, anything above it a pop-up;
+           over a running game everything is a pop-up */
         int base = -1;
         if (!game) {
             for (int i = screens.size() - 1; i >= 0; i--) {
@@ -230,22 +246,29 @@ final class FeNative extends FrameLayout {
             }
             if (base < 0) base = 0;
         }
-        setBackgroundColor(base >= 0 ? C_BG : 0x00000000);
+        backdrop.setVisibility(game ? View.GONE : View.VISIBLE);
+        backdrop.showLogo(false);
+        backdrop.setVersion("");
         for (int i = Math.max(0, base); i < screens.size(); i++) {
             int index = screens.get(i)[0];
             List<El> mine = new ArrayList<El>();
             for (El e : els) if (e.screen == index) mine.add(e);
             if (i == base) {
-                addView(buildPage(mine), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+                layer.addView(buildPage(mine), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
             } else {
                 View scrim = new View(getContext());
                 scrim.setBackgroundColor(C_SCRIM);
                 scrim.setClickable(true);
-                addView(scrim, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-                addView(buildDialog(mine), new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+                layer.addView(scrim, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+                layer.addView(buildDialog(mine), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
             }
         }
     }
+
+
+    /* ------------------------------------------------------------------ */
+    /*  Labels and controls                                               */
+    /* ------------------------------------------------------------------ */
 
     /** Pairs labels with their controls; returns the leftover texts. */
     private void associate(List<El> els) {
@@ -473,7 +496,38 @@ final class FeNative extends FrameLayout {
         return out;
     }
 
+
+    /* ------------------------------------------------------------------ */
+    /*  Pages                                                             */
+    /* ------------------------------------------------------------------ */
+
+    private boolean cpScreen;
+    private final Map<String, El> byName = new HashMap<String, El>();
+
+    private void index(List<El> els) {
+        byName.clear();
+        cpScreen = false;
+        for (El e : els) {
+            if (!e.name.isEmpty()) byName.put(e.name, e);
+            if (e.name.equals("CP_HueSaturation")) cpScreen = true;
+        }
+    }
+
+    /** Buttons the native colour picker replaces. */
+    private boolean cpHidden(El e) {
+        if (!cpScreen) return false;
+        String n = e.name;
+        if (e.k == 'u') return n.startsWith("CP_") && !n.equals("CP_HueSaturation");
+        return n.equals("CP_BaseColor") || n.equals("CP_StripeColor") || n.startsWith("CP_Previous");
+    }
+
+    private static boolean isQuit(El e) {
+        String c = (e.caption + " " + e.name).toUpperCase(Locale.ROOT);
+        return c.contains("QUIT") || c.contains("EXIT");
+    }
+
     private View buildPage(List<El> els) {
+        index(els);
         RectF bounds = new RectF(0, 0, logicalW, logicalH);
         associate(els);
         El title = takeTitle(els, bounds, 0.2f);
@@ -484,113 +538,119 @@ final class FeNative extends FrameLayout {
         List<El> footer = new ArrayList<El>(), tabs = new ArrayList<El>(), rest = new ArrayList<El>();
         List<El> free = new ArrayList<El>();
         for (El e : loose) {
+            if (e.used || cpHidden(e)) continue;
             if (e.k == 'b' || e.k == 't') {
                 if (e.cy() > logicalH * 0.80f) footer.add(e); else free.add(e);
             } else rest.add(e);
         }
         boolean menu = cards.isEmpty() && !hasControls(rest);
-        if (menu) tabs.addAll(free);
-        else {
-            /* section tabs: the buttons lined up with the current section's
-               (unnamed) button; any other free button is an action of the page */
-            List<El> current = new ArrayList<El>();
-            for (El b : free) if (b.k == 'b' && b.name.isEmpty()) current.add(b);
-            for (El b : free) {
-                boolean tab = false;
-                for (El c : current) {
-                    boolean sameSize = Math.abs(b.r.width() - c.r.width()) <= 4 && Math.abs(b.r.height() - c.r.height()) <= 4;
-                    boolean lined = Math.abs(b.r.left - c.r.left) <= 4 || Math.abs(b.r.top - c.r.top) <= 4;
-                    if (b == c || (sameSize && lined && b.k == 'b')) { tab = true; break; }
-                }
-                if (tab) tabs.add(b); else rest.add(b);
+        if (menu) return menuPage(title, free, footer, rest);
+
+        /* section tabs: the buttons lined up with the current section's
+           (unnamed) button; any other free button is an action of the page */
+        List<El> current = new ArrayList<El>();
+        for (El b : free) if (b.k == 'b' && b.name.isEmpty()) current.add(b);
+        for (El b : free) {
+            boolean tab = false;
+            for (El c : current) {
+                boolean sameSize = Math.abs(b.r.width() - c.r.width()) <= 4 && Math.abs(b.r.height() - c.r.height()) <= 4;
+                boolean lined = Math.abs(b.r.left - c.r.left) <= 4 || Math.abs(b.r.top - c.r.top) <= 4;
+                if (b == c || (sameSize && lined && b.k == 'b')) { tab = true; break; }
             }
+            if (tab) tabs.add(b); else rest.add(b);
         }
 
-        LinearLayout page = new LinearLayout(getContext());
-        page.setOrientation(LinearLayout.VERTICAL);
-
-        /* header */
-        LinearLayout header = new LinearLayout(getContext());
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(18), dp(8), dp(12), dp(8));
-        header.setBackgroundColor(C_BAR);
-        TextView t = label(title != null ? title.text : (menu ? "HOMEWORLD" : ""), 22, C_BRIGHT, true);
-        t.setLetterSpacing(0.06f);
-        header.addView(t, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        if (!menu && !tabs.isEmpty()) {
+        LinearLayout win = window();
+        String titleText = title != null ? title.text : "";
+        String section = "";
+        for (El b : tabs) if (b.name.isEmpty()) section = b.caption;
+        if (titleText.isEmpty() && !section.isEmpty()) { titleText = section; section = ""; }
+        win.addView(titleBar(titleText.isEmpty() ? "HOMEWORLD" : titleText));
+        if (!section.isEmpty() || tabs.size() > 1) {
+            TextView sub = label((section.isEmpty() ? titleText : section).toUpperCase(Locale.ROOT) + "//", 13, C_MUTED, true);
+            sub.setLetterSpacing(0.08f);
+            sub.setPadding(dp(18), dp(10), dp(18), dp(6));
+            win.addView(sub);
+        }
+        if (tabs.size() > 1) {
             sortReading(tabs);
-            HorizontalScrollView hs = new HorizontalScrollView(getContext());
-            hs.setHorizontalScrollBarEnabled(false);
-            LinearLayout row = new LinearLayout(getContext());
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            for (El b : tabs) {
-                TextView chip = chip(b);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40));
-                lp.leftMargin = dp(8);
-                row.addView(chip, lp);
-            }
-            hs.addView(row);
-            LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            hl.leftMargin = dp(16);
-            header.addView(hs, hl);
+            win.addView(tabRow(tabs));
         }
-        page.addView(header, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)));
-        View line = new View(getContext());
-        line.setBackgroundColor(C_FRAME);
-        page.addView(line, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
-        ScrollView scroll = new ScrollView(getContext());
-        scroll.setFillViewport(true);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        scroll.getViewTreeObserver().addOnScrollChangedListener(new ViewTreeObserver.OnScrollChangedListener() {
-            @Override public void onScrollChanged() { invalidate(); }
-        });
-        if (menu) {
-            LinearLayout col = new LinearLayout(getContext());
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(Gravity.CENTER);
-            col.setPadding(dp(24), dp(16), dp(24), dp(16));
-            sortReading(tabs);
-            for (El b : tabs) {
-                TextView btn = button(b, false);
-                btn.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(18));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(340), dp(54));
-                lp.topMargin = dp(6);
-                lp.bottomMargin = dp(6);
-                col.addView(btn, lp);
-            }
-            for (El e : rest) {
-                if (e.k == 'u' && !e.text.isEmpty()) {          /* version number and the like */
-                    final TextView info = label(e.text.replace('\t', ' '), 12, C_DIM, false);
-                    info.setGravity(Gravity.CENTER);
-                    info.setPadding(0, dp(16), 0, 0);
-                    col.addView(info, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-                    binders.put(e.id, new Binder() {
-                        @Override public void bind(El x) { setText(info, x.text.replace('\t', ' ')); }
-                    });
-                } else addItem(col, e, rest);
-            }
-            FrameLayout center = new FrameLayout(getContext());
-            center.addView(col, new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-            scroll.addView(center, new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        } else {
-            if (!rest.isEmpty()) {
-                Card c = new Card();
-                c.loose = true;
-                c.r.set(rest.get(0).r);
-                for (El e : rest) { c.items.add(e); c.r.union(e.r); }
-                cards.add(c);
-            }
-            scroll.addView(columns(cards, widthDp() - 24), new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        if (!rest.isEmpty()) {
+            Card c = new Card();
+            c.r.set(rest.get(0).r);
+            for (El e : rest) { c.items.add(e); c.r.union(e.r); }
+            cards.add(c);
         }
-        page.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        ScrollView scroll = scroller();
+        float winW = Math.min(widthDp() - 24, 1100);
+        scroll.addView(columns(cards, winW), new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        win.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        if (!footer.isEmpty()) win.addView(footerBar(footer));
 
-        if (!footer.isEmpty()) page.addView(actionBar(footer, true), new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(68)));
-        return page;
+        FrameLayout holder = new FrameLayout(getContext());
+        int pad = dp(widthDp() > 700 ? 18 : 8);
+        holder.setPadding(pad, pad, pad, pad);
+        FrameLayout.LayoutParams wl = new FrameLayout.LayoutParams(dp(winW), LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        holder.addView(win, wl);
+        return holder;
+    }
+
+    /** Main menu and its sub-menus: a "GAME MENU" window on the right of Kharak. */
+    private View menuPage(El title, List<El> free, List<El> footer, List<El> rest) {
+        backdrop.showLogo(true);
+        List<El> buttons = new ArrayList<El>(free);
+        buttons.addAll(footer);
+        sortReading(buttons);
+        El quit = null;
+        for (El b : buttons) if (isQuit(b)) quit = b;
+        if (quit != null) buttons.remove(quit);
+
+        LinearLayout win = window();
+        win.addView(titleBar(title != null ? title.text : "GAME MENU"));
+        LinearLayout col = new LinearLayout(getContext());
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(14), dp(12), dp(14), dp(14));
+        for (El b : buttons) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
+            lp.bottomMargin = dp(6);
+            col.addView(button(b, false, true), lp);
+        }
+        sortReading(rest);
+        for (El e : rest) {
+            if (e.k == 'u' && !e.text.isEmpty()) {             /* version number and the like */
+                backdrop.setVersion(e.text.replace('\t', ' '));
+                binders.put(e.id, new Binder() {
+                    @Override public void bind(El x) { backdrop.setVersion(x.text.replace('\t', ' ')); }
+                });
+            } else if (e.k == 's') addItem(col, e, rest);
+        }
+        if (quit != null) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
+            lp.topMargin = dp(18);
+            col.addView(button(quit, true, true), lp);
+        }
+        ScrollView sv = scroller();
+        sv.addView(col);
+        win.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        final int w = dp(Math.min(380, widthDp() * 0.46f));
+        FrameLayout holder = new FrameLayout(getContext()) {
+            @Override protected void onMeasure(int ws, int hs) {
+                super.onMeasure(ws, hs);
+            }
+        };
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, LayoutParams.WRAP_CONTENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        lp.rightMargin = dp(widthDp() * 0.06f);
+        lp.topMargin = dp(16);
+        lp.bottomMargin = dp(40);
+        holder.addView(win, lp);
+        return holder;
     }
 
     private View buildDialog(List<El> els) {
+        index(els);
         /* the pop-up's outer frame gives its bounds */
         El frame = null;
         for (El e : els) if (e.k == 'p' && (frame == null || e.area() > frame.area())) frame = e;
@@ -608,32 +668,24 @@ final class FeNative extends FrameLayout {
         for (El e : els) if (e != frame) rest.add(e);
         List<Card> cards = cards(rest, bounds, loose);
         List<El> buttons = new ArrayList<El>(), other = new ArrayList<El>();
-        for (El e : loose) { if (e.k == 'b' || e.k == 't') buttons.add(e); else other.add(e); }
-
-        LinearLayout box = new LinearLayout(getContext());
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(bg(C_CARD, C_FRAME, 14));
-        box.setPadding(dp(20), dp(16), dp(20), dp(14));
-        box.setClickable(true);
-        if (title != null) {
-            TextView tv = label(title.text, 20, C_BRIGHT, true);
-            tv.setPadding(0, 0, 0, dp(8));
-            box.addView(tv);
+        for (El e : loose) {
+            if (e.used || cpHidden(e)) continue;
+            if (e.k == 'b' || e.k == 't') buttons.add(e); else other.add(e);
         }
+
+        LinearLayout win = window();
+        win.setClickable(true);
+        win.addView(titleBar(title != null ? title.text : ""));
         LinearLayout body = new LinearLayout(getContext());
         body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(10), dp(16), dp(6));
         sortReading(other);
         for (El e : other) addItem(body, e, other);
-        if (!cards.isEmpty()) {
-            body.addView(columns(cards, Math.min(widthDp() * 0.9f, 760) - 40));
-        }
-        ScrollView sv = new ScrollView(getContext());
-        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        float maxW = Math.min(widthDp() * 0.92f, cards.size() > 1 ? 820 : 540);
+        if (!cards.isEmpty()) body.addView(columns(cards, maxW - 32));
+        ScrollView sv = scroller();
         sv.addView(body);
-        sv.getViewTreeObserver().addOnScrollChangedListener(new ViewTreeObserver.OnScrollChangedListener() {
-            @Override public void onScrollChanged() { invalidate(); }
-        });
-        box.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        win.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         sortReading(buttons);
         if (!buttons.isEmpty()) {
@@ -641,28 +693,30 @@ final class FeNative extends FrameLayout {
             if (oneRow) {
                 for (El b : buttons) if (Math.abs(b.cy() - buttons.get(0).cy()) > 8) { oneRow = false; break; }
             }
-            if (oneRow) {
-                LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
-                al.topMargin = dp(10);
-                box.addView(actionBar(buttons, false), al);
-            } else {
+            if (oneRow) win.addView(footerBar(buttons));
+            else {
+                LinearLayout list = new LinearLayout(getContext());
+                list.setOrientation(LinearLayout.VERTICAL);
+                list.setPadding(dp(16), dp(4), dp(16), dp(14));
                 for (El b : buttons) {
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-                    lp.topMargin = dp(8);
-                    box.addView(button(b, false), lp);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+                    lp.topMargin = dp(6);
+                    list.addView(button(b, isQuit(b), true), lp);
                 }
+                win.addView(list);
             }
         }
-        int w = dp(Math.min(widthDp() * 0.9f, cards.size() > 1 ? 760 : 480));
-        box.setMinimumWidth(w);
+        final int w = dp(maxW);
         FrameLayout holder = new FrameLayout(getContext()) {
             @Override protected void onMeasure(int ws, int hs) {
                 int maxH = (int) (MeasureSpec.getSize(hs) * 0.92f);
-                super.onMeasure(MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(ws), w), MeasureSpec.EXACTLY),
+                super.onMeasure(ws, hs);
+                View c = getChildAt(0);
+                c.measure(MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(ws), w), MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
             }
         };
-        holder.addView(box, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        holder.addView(win, new FrameLayout.LayoutParams(w, LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         return holder;
     }
 
@@ -676,9 +730,131 @@ final class FeNative extends FrameLayout {
         return false;
     }
 
-    /** Cards in columns, keeping the designer's left-to-right order. */
+    /* ------------------------------------------------------------------ */
+    /*  Window chrome                                                     */
+    /* ------------------------------------------------------------------ */
+
+    private LinearLayout window() {
+        LinearLayout w = new LinearLayout(getContext());
+        w.setOrientation(LinearLayout.VERTICAL);
+        w.setBackground(bg(C_WIN, C_LINE_DIM, 2));
+        return w;
+    }
+
+    /** Title, then a thin rule with a bright tick and small blocks, like the
+        game's own window bars. */
+    private View titleBar(String title) {
+        LinearLayout bar = new LinearLayout(getContext());
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setPadding(dp(18), dp(12), dp(14), 0);
+        TextView t = label(title.toUpperCase(Locale.ROOT), 22, C_HEAD, true);
+        t.setLetterSpacing(0.08f);
+        t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        bar.addView(t);
+        View decor = new View(getContext()) {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas c) {
+                float w = getWidth(), h = getHeight(), y = h / 2f, s = Math.max(1f, unit);
+                p.setColor(C_LINE_DIM);
+                c.drawRect(0, y - s / 2, w, y + s / 2, p);
+                p.setColor(C_LINE);
+                c.drawRect(0, y - s, Math.min(w, dp(90)), y + s, p);
+                for (int i = 0; i < 3; i++) {
+                    float x = w - dp(10) - i * dp(9);
+                    c.drawRect(x - dp(5), y - dp(2.5f), x, y + dp(2.5f), p);
+                }
+            }
+        };
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14));
+        dl.topMargin = dp(6);
+        bar.addView(decor, dl);
+        return bar;
+    }
+
+    private ScrollView scroller() {
+        ScrollView s = new ScrollView(getContext());
+        s.setFillViewport(false);
+        s.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        s.setVerticalScrollBarEnabled(true);
+        return s;
+    }
+
+    /** Segmented section tabs; the current section has no action. */
+    private View tabRow(List<El> tabs) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        boolean scroll = tabs.size() > 5 || widthDp() < 600;
+        for (int i = 0; i < tabs.size(); i++) {
+            final El e = tabs.get(i);
+            final TextView c = label(e.caption.toUpperCase(Locale.ROOT), 14, C_TEXT, true);
+            c.setGravity(Gravity.CENTER);
+            c.setSingleLine(true);
+            c.setPadding(dp(14), 0, dp(14), 0);
+            final boolean current = e.name.isEmpty();
+            if (!current) tap(c, "fe.tap " + e.id);
+            binders.put(e.id, new Binder() {
+                @Override public void bind(El x) {
+                    boolean sel = current || (x.k == 't' && x.checked());
+                    c.setBackground(bg(sel ? C_CELL_HI : C_CELL_DARK, sel ? C_LINE : C_LINE_DIM, 1));
+                    c.setTextColor(sel ? C_HEAD : C_MUTED);
+                    c.setAlpha(x.disabled() && !sel ? 0.45f : 1f);
+                }
+            });
+            binders.get(e.id).bind(e);
+            LinearLayout.LayoutParams lp = scroll
+                ? new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40))
+                : new LinearLayout.LayoutParams(0, dp(40), 1f);
+            if (i > 0) lp.leftMargin = dp(3);
+            row.addView(c, lp);
+        }
+        View out = row;
+        if (scroll) {
+            android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(getContext());
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(row);
+            out = hs;
+        }
+        LinearLayout box = new LinearLayout(getContext());
+        box.setPadding(dp(16), 0, dp(16), dp(8));
+        box.addView(out, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    /** Bottom bar: back / cancel teal on the left, the last (accept) rust on the right. */
+    private View footerBar(List<El> buttons) {
+        Collections.sort(buttons, new Comparator<El>() {
+            @Override public int compare(El a, El b) { return Float.compare(a.r.left, b.r.left); }
+        });
+        LinearLayout bar = new LinearLayout(getContext());
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(10), dp(14), dp(12));
+        boolean narrow = widthDp() < 560;
+        for (int i = 0; i < buttons.size(); i++) {
+            El e = buttons.get(i);
+            boolean primary = buttons.size() > 1 && i == buttons.size() - 1;
+            TextView b = button(e, primary, false);
+            b.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = narrow
+                ? new LinearLayout.LayoutParams(0, dp(46), 1f)
+                : new LinearLayout.LayoutParams(dp(190), dp(46));
+            if (i > 0) lp.leftMargin = dp(8);
+            if (!narrow && primary) bar.addView(new View(getContext()), new LinearLayout.LayoutParams(0, 1, 1f));
+            bar.addView(b, lp);
+        }
+        View rule = new View(getContext());
+        rule.setBackgroundColor(C_LINE_DIM);
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(rule, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        box.addView(bar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    /** Sections in columns, keeping the designer's left-to-right order. */
     private View columns(List<Card> cards, float widthDp) {
-        int n = Math.max(1, Math.min(cards.size(), (int) (widthDp / 300f)));
+        int n = Math.max(1, Math.min(cards.size(), (int) (widthDp / 420f)));
         float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
         for (Card c : cards) { minX = Math.min(minX, c.r.centerX()); maxX = Math.max(maxX, c.r.centerX()); }
         List<List<Card>> cols = new ArrayList<List<Card>>();
@@ -687,7 +863,6 @@ final class FeNative extends FrameLayout {
             int i = maxX - minX < 1 ? 0 : (int) ((c.r.centerX() - minX) / (maxX - minX + 0.001f) * n);
             cols.get(Math.max(0, Math.min(n - 1, i))).add(c);
         }
-        /* don't leave a column empty while another holds several cards */
         for (int i = 0; i < n; i++) {
             if (!cols.get(i).isEmpty()) continue;
             int big = 0;
@@ -696,7 +871,7 @@ final class FeNative extends FrameLayout {
         }
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(12), dp(12), dp(12), dp(12));
+        row.setPadding(dp(8), dp(4), dp(8), dp(10));
         for (List<Card> col : cols) {
             if (col.isEmpty()) continue;
             Collections.sort(col, new Comparator<Card>() {
@@ -706,26 +881,24 @@ final class FeNative extends FrameLayout {
             v.setOrientation(LinearLayout.VERTICAL);
             for (Card c : col) {
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                lp.bottomMargin = dp(12);
-                v.addView(card(c), lp);
+                lp.bottomMargin = dp(10);
+                v.addView(section(c), lp);
             }
             LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            cl.leftMargin = dp(6);
-            cl.rightMargin = dp(6);
+            cl.leftMargin = dp(8);
+            cl.rightMargin = dp(8);
             row.addView(v, cl);
         }
         return row;
     }
 
-    private View card(Card c) {
+    private View section(Card c) {
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(bg(C_CARD, C_FRAME, 12));
-        box.setPadding(dp(14), dp(10), dp(14), dp(12));
         if (!c.heading.isEmpty()) {
-            TextView h = label(c.heading.toUpperCase(Locale.ROOT), 13, C_CYAN, true);
-            h.setLetterSpacing(0.1f);
-            h.setPadding(0, 0, 0, dp(6));
+            TextView h = label(c.heading.toUpperCase(Locale.ROOT) + "//", 13, C_MUTED, true);
+            h.setLetterSpacing(0.08f);
+            h.setPadding(0, dp(8), 0, dp(6));
             box.addView(h);
         }
         List<El> items = new ArrayList<El>(c.items);
@@ -735,52 +908,50 @@ final class FeNative extends FrameLayout {
     }
 
     /* ------------------------------------------------------------------ */
-    /*  Controls                                                          */
+    /*  Controls: label on the left, teal value cell on the right         */
     /* ------------------------------------------------------------------ */
 
-    private final List<El> doneRadios = new ArrayList<El>();
-
     private void addItem(LinearLayout into, El e, List<El> siblings) {
+        if (e.used || cpHidden(e)) return;
         switch (e.k) {
             case 'b':
             case 't': {
-                TextView b = button(e, false);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
-                lp.topMargin = dp(6);
-                into.addView(b, lp);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+                lp.topMargin = dp(5);
+                into.addView(button(e, false, true), lp);
                 break;
             }
             case 'c':
-                into.addView(checkRow(e), rowLp(48));
+                into.addView(checkRow(e), rowLp());
                 break;
             case 'r': {
                 if (doneRadios.contains(e)) break;
+                List<El> group = new ArrayList<El>();
                 for (El o : siblings) {
-                    if (o.k == 'r' && o.name.equals(e.name) && !doneRadios.contains(o)) {
-                        doneRadios.add(o);
-                        into.addView(radioRow(o), rowLp(44));
-                    }
+                    if (o.k == 'r' && o.name.equals(e.name) && !doneRadios.contains(o)) { group.add(o); doneRadios.add(o); }
                 }
+                into.addView(radioGroup(group), rowLp());
                 break;
             }
             case 'H':
             case 'V':
-                into.addView(slider(e), rowLp(LinearLayout.LayoutParams.WRAP_CONTENT));
+                into.addView(slider(e), rowLp());
                 break;
             case 'l':
-                into.addView(list(e), rowLp(LinearLayout.LayoutParams.WRAP_CONTENT));
+                into.addView(list(e), rowLp());
                 break;
             case 'e':
-                into.addView(field(e), rowLp(LinearLayout.LayoutParams.WRAP_CONTENT));
+                into.addView(field(e), rowLp());
                 break;
             case 'u':
-                if (e.minus != null) into.addView(stepper(e), rowLp(52));
-                else if (!e.text.isEmpty()) into.addView(valueRow(e), rowLp(LinearLayout.LayoutParams.WRAP_CONTENT));
-                else into.addView(live(e), rowLp(LinearLayout.LayoutParams.WRAP_CONTENT));
+                if (e.name.equals("CP_HueSaturation")) into.addView(colourPicker(), rowLp());
+                else if (e.minus != null) into.addView(stepper(e), rowLp());
+                else if (!e.text.isEmpty()) into.addView(valueRow(e), rowLp());
+                /* text-less engine drawings (pictures, previews) have no native form */
                 break;
             case 'v': {
                 View l = new View(getContext());
-                l.setBackgroundColor(C_FRAME);
+                l.setBackgroundColor(C_LINE_DIM);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
                 lp.topMargin = dp(8);
                 lp.bottomMargin = dp(8);
@@ -789,13 +960,12 @@ final class FeNative extends FrameLayout {
             }
             case 's': {
                 boolean big = e.fh >= 16;
-                TextView t = label(e.text, big ? 16 : 14, big ? C_BRIGHT : C_MUTED, big);
+                final TextView t = label(e.text, big ? 16 : 14, big ? C_HEAD : C_MUTED, big);
                 t.setSingleLine(false);
                 t.setPadding(0, dp(4), 0, dp(4));
                 if (e.just == 3) t.setGravity(Gravity.CENTER_HORIZONTAL);
                 into.addView(t);
-                final TextView tv = t;
-                binders.put(e.id, new Binder() { @Override public void bind(El x) { setText(tv, x.text); } });
+                binders.put(e.id, new Binder() { @Override public void bind(El x) { setText(t, x.text); } });
                 break;
             }
             default:
@@ -803,26 +973,59 @@ final class FeNative extends FrameLayout {
         }
     }
 
-    private LinearLayout.LayoutParams rowLp(int h) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h < 0 ? h : dp(h));
-        lp.topMargin = dp(4);
+    private LinearLayout.LayoutParams rowLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(3);
         return lp;
     }
 
-    private TextView button(final El e, boolean primary) {
-        final TextView b = label(e.caption, 15, primary ? C_GREEN_INK : C_BRIGHT, true);
-        b.setGravity(Gravity.CENTER);
+    /** Caption on the left half, control on the right half. */
+    private LinearLayout row(String caption, View control, int controlH) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(46));
+        row.setPadding(dp(10), dp(3), dp(3), dp(3));
+        row.setBackground(bg(0x14FFFFFF, 0, 1));
+        TextView t = label(caption, 15, C_TEXT, false);
+        t.setSingleLine(false);
+        t.setMaxLines(3);
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tl.rightMargin = dp(10);
+        row.addView(t, tl);
+        row.addView(control, new LinearLayout.LayoutParams(0, controlH, 1.1f));
+        return row;
+    }
+
+    private String captionOf(El e) {
+        return e.caption.isEmpty() ? prettyName(e.name) : e.caption;
+    }
+
+    private TextView cell(String s) {
+        TextView c = label(s, 15, C_HEAD, true);
+        c.setGravity(Gravity.CENTER);
+        c.setSingleLine(true);
+        c.setEllipsize(TextUtils.TruncateAt.END);
+        c.setPadding(dp(10), 0, dp(10), 0);
+        c.setBackground(bg(C_CELL, 0, 1));
+        return c;
+    }
+
+    /** Teal (or rust) block button; menu buttons have their text on the left. */
+    private TextView button(final El e, final boolean rust, boolean leftText) {
+        final TextView b = label(e.caption.toUpperCase(Locale.ROOT), 16, C_HEAD, true);
+        b.setLetterSpacing(0.05f);
+        b.setGravity(leftText ? Gravity.CENTER_VERTICAL | Gravity.START : Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(TextUtils.TruncateAt.END);
         b.setPadding(dp(16), 0, dp(16), 0);
-        final boolean prim = primary;
         tap(b, "fe.tap " + e.id);
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) {
                 boolean on = x.k == 't' && x.checked();
-                if (prim) b.setBackground(bg(x.disabled() ? 0xFF24412A : C_GREEN, 0, 10));
-                else b.setBackground(bg(on ? C_SEL_FILL : C_CELL, on ? C_CYAN : C_FRAME, 10));
-                b.setAlpha(x.disabled() ? 0.45f : 1f);
+                int fill = rust ? (on ? C_RUST_HI : C_RUST) : (on ? C_CELL_HI : C_CELL);
+                b.setBackground(bg(fill, on ? C_LINE : 0, 1));
+                b.setAlpha(x.disabled() ? 0.4f : 1f);
                 b.setEnabled(!x.disabled());
             }
         });
@@ -830,122 +1033,72 @@ final class FeNative extends FrameLayout {
         return b;
     }
 
-    /** Section tab in the header; the current section has no action. */
-    private TextView chip(final El e) {
-        final TextView c = label(e.caption, 14, C_TEXT, true);
-        c.setGravity(Gravity.CENTER);
-        c.setSingleLine(true);
-        c.setPadding(dp(16), 0, dp(16), 0);
-        final boolean current = e.name.isEmpty();
-        if (!current) tap(c, "fe.tap " + e.id);
-        binders.put(e.id, new Binder() {
-            @Override public void bind(El x) {
-                boolean sel = current || (x.k == 't' && x.checked());
-                c.setBackground(bg(sel ? C_SEL_FILL : C_CELL, sel ? C_CYAN : C_FRAME, 20));
-                c.setTextColor(sel ? C_BRIGHT : C_TEXT);
-                c.setAlpha(x.disabled() && !sel ? 0.45f : 1f);
-            }
-        });
-        binders.get(e.id).bind(e);
-        return c;
-    }
-
-    /** Bottom bar: first button left (back), the last one primary on the right. */
-    private View actionBar(List<El> buttons, boolean page) {
-        Collections.sort(buttons, new Comparator<El>() {
-            @Override public int compare(El a, El b) { return Float.compare(a.r.left, b.r.left); }
-        });
-        LinearLayout bar = new LinearLayout(getContext());
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        if (page) {
-            bar.setBackgroundColor(C_BAR);
-            bar.setPadding(dp(14), dp(8), dp(14), dp(8));
-        }
-        for (int i = 0; i < buttons.size(); i++) {
-            El e = buttons.get(i);
-            boolean primary = buttons.size() > 1 && i == buttons.size() - 1;
-            TextView b = button(e, primary);
-            b.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(16));
-            LinearLayout.LayoutParams lp = page
-                ? new LinearLayout.LayoutParams(dp(200), LinearLayout.LayoutParams.MATCH_PARENT)
-                : new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
-            if (i > 0) lp.leftMargin = dp(10);
-            if (page && i == buttons.size() - 1 && buttons.size() > 1) {
-                View gap = new View(getContext());
-                bar.addView(gap, new LinearLayout.LayoutParams(0, 1, 1f));
-            }
-            bar.addView(b, lp);
-        }
-        return bar;
-    }
-
     private View checkRow(final El e) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = label(e.caption.isEmpty() ? prettyName(e.name) : e.caption, 15, C_TEXT, false);
-        t.setSingleLine(false);
-        t.setMaxLines(2);
-        row.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        final Toggle sw = new Toggle(getContext(), false);
-        row.addView(sw, new LinearLayout.LayoutParams(dp(48), dp(28)));
+        final TextView v = cell("");
+        final LinearLayout row = row(captionOf(e), v, dp(38));
         tap(row, "fe.tap " + e.id);
-        final View r = row;
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) {
-                sw.set(x.checked());
-                r.setAlpha(x.disabled() ? 0.45f : 1f);
-                r.setEnabled(!x.disabled());
+                boolean on = x.checked();
+                setText(v, on ? "ON" : "OFF");
+                v.setBackground(bg(on ? C_CELL_HI : C_CELL_DARK, on ? 0 : C_LINE_DIM, 1));
+                v.setTextColor(on ? C_HEAD : C_MUTED);
+                row.setAlpha(x.disabled() ? 0.45f : 1f);
+                row.setEnabled(!x.disabled());
             }
         });
         binders.get(e.id).bind(e);
         return row;
     }
 
-    private View radioRow(final El e) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(10), 0, dp(10), 0);
-        final Toggle dot = new Toggle(getContext(), true);
-        row.addView(dot, new LinearLayout.LayoutParams(dp(22), dp(22)));
-        TextView t = label(e.caption.isEmpty() ? prettyName(e.name) : e.caption, 15, C_TEXT, false);
-        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        tl.leftMargin = dp(12);
-        row.addView(t, tl);
-        tap(row, "fe.tap " + e.id);
-        final View r = row;
-        binders.put(e.id, new Binder() {
-            @Override public void bind(El x) {
-                dot.set(x.checked());
-                r.setBackground(bg(x.checked() ? C_SEL_FILL : C_CELL, x.checked() ? C_CYAN : C_FRAME, 10));
-                r.setAlpha(x.disabled() ? 0.45f : 1f);
-                r.setEnabled(!x.disabled());
-            }
-        });
-        binders.get(e.id).bind(e);
-        return row;
+    /** Short options side by side as segments, longer ones as a column. */
+    private View radioGroup(List<El> group) {
+        int chars = 0;
+        for (El r : group) chars += captionOf(r).length();
+        boolean across = group.size() <= 4 && chars <= (widthDp() > 700 ? 34 : 22);
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(across ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        for (int i = 0; i < group.size(); i++) {
+            final El e = group.get(i);
+            final TextView c = cell(captionOf(e).toUpperCase(Locale.ROOT));
+            if (!across) c.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            tap(c, "fe.tap " + e.id);
+            binders.put(e.id, new Binder() {
+                @Override public void bind(El x) {
+                    boolean on = x.checked();
+                    c.setBackground(bg(on ? C_CELL_HI : C_CELL_DARK, on ? C_LINE : C_LINE_DIM, 1));
+                    c.setTextColor(on ? C_HEAD : C_MUTED);
+                    c.setAlpha(x.disabled() ? 0.45f : 1f);
+                    c.setEnabled(!x.disabled());
+                }
+            });
+            binders.get(e.id).bind(e);
+            LinearLayout.LayoutParams lp = across
+                ? new LinearLayout.LayoutParams(0, dp(42), 1f)
+                : new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+            if (i > 0) { if (across) lp.leftMargin = dp(3); else lp.topMargin = dp(3); }
+            box.addView(c, lp);
+        }
+        return box;
     }
 
     private View slider(final El e) {
-        LinearLayout box = new LinearLayout(getContext());
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(0, dp(4), 0, dp(4));
-        LinearLayout top = new LinearLayout(getContext());
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        TextView cap = label(e.caption.isEmpty() ? prettyName(e.name) : e.caption, 15, C_TEXT, false);
-        top.addView(cap, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        final TextView value = label("", 15, C_CYAN, true);
-        top.addView(value);
-        box.addView(top);
+        LinearLayout right = new LinearLayout(getContext());
+        right.setOrientation(LinearLayout.HORIZONTAL);
+        right.setGravity(Gravity.CENTER_VERTICAL);
+        right.setBackground(bg(C_CELL_DARK, C_LINE_DIM, 1));
         final SeekBar bar = new SeekBar(getContext());
         bar.setMax(e.max);
         if (Build.VERSION.SDK_INT >= 21) {
-            bar.setProgressTintList(ColorStateList.valueOf(C_CYAN));
-            bar.setThumbTintList(ColorStateList.valueOf(C_BRIGHT));
-            bar.setProgressBackgroundTintList(ColorStateList.valueOf(C_FRAME));
+            bar.setProgressTintList(ColorStateList.valueOf(C_CELL_HI));
+            bar.setThumbTintList(ColorStateList.valueOf(C_HEAD));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(C_LINE_DIM));
         }
+        right.addView(bar, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        final TextView value = label("", 14, C_HEAD, true);
+        value.setGravity(Gravity.CENTER);
+        value.setBackground(bg(C_CELL, 0, 1));
+        right.addView(value, new LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.MATCH_PARENT));
         final boolean[] tracking = { false };
         final long[] lastSent = { 0 };
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -964,26 +1117,21 @@ final class FeNative extends FrameLayout {
                 send("fe.slide " + e.id + " " + s.getProgress());
             }
         });
-        box.addView(bar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
-        if (!e.minLabel.isEmpty() || !e.maxLabel.isEmpty()) {
-            LinearLayout ends = new LinearLayout(getContext());
-            ends.setOrientation(LinearLayout.HORIZONTAL);
-            ends.addView(label(e.minLabel, 12, C_DIM, false), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            ends.addView(label(e.maxLabel, 12, C_DIM, false));
-            box.addView(ends);
-        }
-        final View b = box;
+        String cap = captionOf(e);
+        if (!e.minLabel.isEmpty() || !e.maxLabel.isEmpty())
+            cap += "\n" + e.minLabel + (e.maxLabel.isEmpty() ? "" : " → " + e.maxLabel);
+        final LinearLayout row = row(cap, right, dp(38));
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) {
                 if (bar.getMax() != x.max) bar.setMax(x.max);
                 if (!tracking[0] && bar.getProgress() != x.val) bar.setProgress(x.val);
                 value.setText(percent(bar.getProgress(), bar.getMax()));
                 bar.setEnabled(!x.disabled());
-                b.setAlpha(x.disabled() ? 0.45f : 1f);
+                row.setAlpha(x.disabled() ? 0.45f : 1f);
             }
         });
         binders.get(e.id).bind(e);
-        return box;
+        return row;
     }
 
     private static String percent(int v, int max) {
@@ -994,15 +1142,16 @@ final class FeNative extends FrameLayout {
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
         if (!e.caption.isEmpty()) {
-            TextView c = label(e.caption, 13, C_MUTED, true);
-            c.setPadding(0, dp(4), 0, dp(4));
+            TextView c = label(e.caption.toUpperCase(Locale.ROOT), 13, C_MUTED, true);
+            c.setLetterSpacing(0.06f);
+            c.setPadding(0, dp(6), 0, dp(4));
             box.addView(c);
         }
         final LinearLayout rows = new LinearLayout(getContext());
         rows.setOrientation(LinearLayout.VERTICAL);
         final ScrollView sv = new ScrollView(getContext());
-        sv.setBackground(bg(C_CELL, C_FRAME, 10));
-        sv.setPadding(dp(4), dp(4), dp(4), dp(4));
+        sv.setBackground(bg(C_CELL_DARK, C_LINE_DIM, 1));
+        sv.setPadding(dp(3), dp(3), dp(3), dp(3));
         sv.addView(rows);
         sv.setOnTouchListener(new OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
@@ -1061,14 +1210,14 @@ final class FeNative extends FrameLayout {
                                 send("fe.list " + e.id + " " + idx + " " + (dbl ? 1 : 0));
                             }
                         });
-                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
                         lp.bottomMargin = dp(2);
                         rows.addView(row, lp);
                     }
                 }
                 for (int i = 0; i < rows.getChildCount() && i < items.size(); i++) {
                     View row = rows.getChildAt(i);
-                    row.setBackground(i == x.sel ? bg(C_SEL_FILL, C_CYAN, 8) : null);
+                    row.setBackground(bg(i == x.sel ? C_CELL_HI : C_CELL, 0, 1));
                 }
             }
         });
@@ -1077,20 +1226,14 @@ final class FeNative extends FrameLayout {
     }
 
     private View field(final El e) {
-        LinearLayout box = new LinearLayout(getContext());
-        box.setOrientation(LinearLayout.VERTICAL);
-        if (!e.caption.isEmpty()) {
-            TextView c = label(e.caption, 13, C_MUTED, true);
-            c.setPadding(0, dp(4), 0, dp(4));
-            box.addView(c);
-        }
         final EditText ed = new EditText(getContext());
         ed.setSingleLine(true);
-        ed.setTextColor(C_BRIGHT);
+        ed.setTextColor(C_HEAD);
         ed.setHintTextColor(C_DIM);
-        ed.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(16));
-        ed.setBackground(bg(C_CELL, C_FRAME, 10));
-        ed.setPadding(dp(12), 0, dp(12), 0);
+        ed.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(15));
+        ed.setTypeface(condensed);
+        ed.setBackground(bg(C_CELL, C_LINE_DIM, 1));
+        ed.setPadding(dp(10), 0, dp(10), 0);
         ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         ed.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         final String[] sent = { e.text };
@@ -1114,7 +1257,6 @@ final class FeNative extends FrameLayout {
         ed.setOnFocusChangeListener(new OnFocusChangeListener() {
             @Override public void onFocusChange(View v, boolean has) { if (!has) commit.run(); }
         });
-        box.addView(ed, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) {
                 if (!ed.hasFocus() && !x.text.equals(ed.getText().toString())) {
@@ -1124,29 +1266,26 @@ final class FeNative extends FrameLayout {
                 ed.setEnabled(!x.disabled());
             }
         });
-        return box;
+        return row(captionOf(e), ed, dp(40));
     }
 
-    /** What an engine region prints: caption on the left, value on the right. */
+    /** What an engine region prints: caption on the left, value in a cell. */
     private View valueRow(final El e) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(dp(40));
-        row.setPadding(dp(12), dp(6), dp(12), dp(6));
-        row.setBackground(bg(C_CELL, C_FRAME, 10));
-        if (!e.caption.isEmpty()) {
-            TextView c = label(e.caption, 14, C_MUTED, false);
-            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            cl.rightMargin = dp(12);
-            row.addView(c, cl);
-        }
-        final TextView v = label("", 15, C_BRIGHT, true);
-        v.setGravity(e.caption.isEmpty() ? Gravity.START : Gravity.END);
+        final TextView v = label("", 15, C_HEAD, true);
         v.setSingleLine(false);
         v.setMaxLines(3);
-        row.addView(v, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        tap(row, "fe.tap " + e.id);
+        View out;
+        if (!e.caption.isEmpty()) {
+            v.setGravity(Gravity.CENTER);
+            v.setPadding(dp(10), dp(6), dp(10), dp(6));
+            v.setBackground(bg(C_CELL, 0, 1));
+            out = row(e.caption, v, LinearLayout.LayoutParams.WRAP_CONTENT);
+        } else {
+            v.setTextColor(C_TEXT);
+            v.setPadding(dp(10), dp(6), dp(10), dp(6));
+            out = v;
+        }
+        tap(out, "fe.tap " + e.id);
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) {
                 String s = x.text.replace('\t', ' ').replaceAll(" {2,}", "  ").trim();
@@ -1154,150 +1293,298 @@ final class FeNative extends FrameLayout {
             }
         });
         binders.get(e.id).bind(e);
-        return row;
+        return out;
     }
 
     private View stepper(final El e) {
-        LinearLayout row = new LinearLayout(getContext());
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView c = label(e.caption.isEmpty() ? prettyName(e.name) : e.caption, 15, C_TEXT, false);
-        row.addView(c, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView minus = label("−", 22, C_BRIGHT, true);
-        minus.setGravity(Gravity.CENTER);
-        minus.setBackground(bg(C_CELL, C_FRAME, 10));
+        LinearLayout ctl = new LinearLayout(getContext());
+        ctl.setOrientation(LinearLayout.HORIZONTAL);
+        TextView minus = cell("◀");
+        minus.setTextColor(C_HEAD);
         tap(minus, "fe.tap " + e.minus.id);
-        row.addView(minus, new LinearLayout.LayoutParams(dp(48), dp(44)));
-        final TextView v = label("", 18, C_CYAN, true);
-        v.setGravity(Gravity.CENTER);
-        row.addView(v, new LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT));
-        TextView plus = label("+", 22, C_BRIGHT, true);
-        plus.setGravity(Gravity.CENTER);
-        plus.setBackground(bg(C_CELL, C_FRAME, 10));
+        ctl.addView(minus, new LinearLayout.LayoutParams(dp(46), LinearLayout.LayoutParams.MATCH_PARENT));
+        final TextView v = cell("");
+        v.setBackground(bg(C_CELL_DARK, C_LINE_DIM, 1));
+        LinearLayout.LayoutParams vl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        vl.leftMargin = dp(3);
+        vl.rightMargin = dp(3);
+        ctl.addView(v, vl);
+        TextView plus = cell("▶");
         tap(plus, "fe.tap " + e.plus.id);
-        row.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(44)));
+        ctl.addView(plus, new LinearLayout.LayoutParams(dp(46), LinearLayout.LayoutParams.MATCH_PARENT));
         binders.put(e.id, new Binder() {
             @Override public void bind(El x) { setText(v, x.text.replace('\t', ' ').trim()); }
         });
         binders.get(e.id).bind(e);
-        return row;
+        return row(captionOf(e), ctl, dp(40));
     }
 
     /* ------------------------------------------------------------------ */
-    /*  Live engine views                                                 */
+    /*  Team colours                                                      */
     /* ------------------------------------------------------------------ */
 
-    private View live(El e) {
+    /** Base / stripe switch, hue-saturation pad with a brightness bar, a
+        ship painted in both colours and the recent colour pairs. */
+    private View colourPicker() {
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
-        if (!e.caption.isEmpty()) {
-            TextView c = label(e.caption, 13, C_MUTED, true);
-            c.setPadding(0, dp(4), 0, dp(4));
-            box.addView(c);
+
+        LinearLayout modes = new LinearLayout(getContext());
+        modes.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView[] mode = new TextView[2];
+        String[] names = { "CP_BaseColor", "CP_StripeColor" };
+        String[] caps = { "BASE COLOUR", "STRIPE COLOUR" };
+        for (int i = 0; i < 2; i++) {
+            final int m = i;
+            final TextView c = new TextView(getContext()) {
+                private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override protected void onDraw(Canvas cv) {
+                    boolean on = cpMode == m;
+                    float w = getWidth(), h = getHeight(), sw = Math.max(1f, unit);
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(on ? C_CELL_HI : C_CELL_DARK);
+                    cv.drawRect(0, 0, w, h, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(sw);
+                    p.setColor(on ? C_LINE : C_LINE_DIM);
+                    cv.drawRect(sw / 2, sw / 2, w - sw / 2, h - sw / 2, p);
+                    p.setStyle(Paint.Style.FILL);
+                    int want = on ? C_HEAD : C_MUTED;
+                    if (getCurrentTextColor() != want) setTextColor(want);
+                    super.onDraw(cv);
+                    p.setColor(0xFF000000 | (m == 0 ? cpBase : cpStripe));
+                    float s = h * 0.42f;
+                    cv.drawRect(w - dp(10) - s, (h - s) / 2f, w - dp(10), (h + s) / 2f, p);
+                }
+            };
+            c.setText(caps[i]);
+            c.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(14));
+            c.setTypeface(condensedBold);
+            c.setGravity(Gravity.CENTER_VERTICAL);
+            c.setPadding(dp(12), 0, dp(36), 0);
+            c.setSingleLine(true);
+            El btn = byName.get(names[i]);
+            if (btn != null) tap(c, "fe.tap " + btn.id);
+            else {
+                c.setClickable(true);
+                c.setOnClickListener(new OnClickListener() {
+                    @Override public void onClick(View v) { cpMode = m; for (View x : cpViews) x.invalidate(); }
+                });
+            }
+            mode[i] = c;
+            cpViews.add(c);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            if (i > 0) lp.leftMargin = dp(3);
+            modes.addView(c, lp);
         }
-        LiveView lv = new LiveView(getContext(), e.id, e.r.width() / e.r.height());
-        lives.add(lv);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.CENTER_HORIZONTAL;
-        box.addView(lv, lp);
+        box.addView(modes);
+
+        LinearLayout mid = new LinearLayout(getContext());
+        mid.setOrientation(LinearLayout.HORIZONTAL);
+        HsvPad pad = new HsvPad(getContext());
+        cpViews.add(pad);
+        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(0, dp(190), 1f);
+        pl.topMargin = dp(6);
+        mid.addView(pad, pl);
+        ShipSwatch ship = new ShipSwatch(getContext());
+        cpViews.add(ship);
+        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(0, dp(190), 0.8f);
+        sl.topMargin = dp(6);
+        sl.leftMargin = dp(6);
+        mid.addView(ship, sl);
+        box.addView(mid);
+
+        LinearLayout prev = new LinearLayout(getContext());
+        prev.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < 5; i++) {
+            final int n = i;
+            View sw = new View(getContext()) {
+                private final Paint p = new Paint();
+                @Override protected void onDraw(Canvas c) {
+                    float w = getWidth(), h = getHeight();
+                    p.setColor(C_CELL_DARK);
+                    c.drawRect(0, 0, w, h, p);
+                    if (cpPrev[n][0] == 0) return;
+                    p.setColor(0xFF000000 | cpPrev[n][1]);
+                    c.drawRect(dp(3), dp(3), w - dp(3), h * 0.62f, p);
+                    p.setColor(0xFF000000 | cpPrev[n][2]);
+                    c.drawRect(dp(3), h * 0.62f, w - dp(3), h - dp(3), p);
+                }
+            };
+            El btn = byName.get("CP_Previous" + i);
+            if (btn != null) tap(sw, "fe.tap " + btn.id);
+            cpViews.add(sw);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            prev.addView(sw, lp);
+        }
+        LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rl.topMargin = dp(6);
+        box.addView(prev, rl);
         return box;
     }
 
-    /** A see-through box the engine draws one of its views into; touches go to it. */
-    private final class LiveView extends View {
-        final int id;
-        final float aspect;
-        private long lastMove;
+    private int cpCurrent() { return 0xFF000000 | (cpMode != 0 ? cpStripe : cpBase); }
 
-        LiveView(Context c, int id, float aspect) {
-            super(c);
-            this.id = id;
-            this.aspect = Math.max(0.3f, Math.min(4f, aspect));
+    /** Hue across, saturation down, brightness in the bar on the right. */
+    private final class HsvPad extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private Bitmap field;
+        private final float[] hsv = new float[3];
+        private boolean dragging;
+        private int target = -1;        /* 0 pad, 1 bar */
+        private long lastSent;
+
+        HsvPad(Context c) { super(c); }
+
+        private float barW() { return dp(30); }
+
+        @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+            int fw = Math.max(1, (int) ((w - barW() - dp(8)) / 2)), fh = Math.max(1, h / 2);
+            int[] px = new int[fw * fh];
+            float[] t = new float[3];
+            for (int y = 0; y < fh; y++) {
+                for (int x = 0; x < fw; x++) {
+                    t[0] = 360f * x / fw;
+                    t[1] = 1f - (float) y / (fh - 1 > 0 ? fh - 1 : 1);
+                    t[2] = 1f;
+                    px[y * fw + x] = Color.HSVToColor(t);
+                }
+            }
+            field = Bitmap.createBitmap(px, fw, fh, Bitmap.Config.ARGB_8888);
         }
 
-        /* always exactly the engine view's shape: no letter-boxing */
-        @Override protected void onMeasure(int ws, int hs) {
-            int w = MeasureSpec.getSize(ws);
-            int h = (int) (w / aspect);
-            int maxH = dp(240), minH = dp(48);
-            if (h > maxH) h = maxH;
-            if (h < minH) h = minH;
-            int ww = Math.min(w, (int) (h * aspect));
-            setMeasuredDimension(ww, (int) (ww / aspect));
+        @Override protected void onDraw(Canvas c) {
+            if (!dragging) Color.colorToHSV(cpCurrent(), hsv);
+            float w = getWidth(), h = getHeight(), padW = w - barW() - dp(8);
+            if (field != null) {
+                p.setFilterBitmap(true);
+                c.drawBitmap(field, null, new RectF(0, 0, padW, h), p);
+            }
+            /* brightness darkens the pad */
+            p.setColor(Color.argb((int) ((1f - hsv[2]) * 200), 0, 0, 0));
+            c.drawRect(0, 0, padW, h, p);
+            float bx = padW + dp(8);
+            float[] top = { hsv[0], hsv[1], 1f };
+            p.setShader(new LinearGradient(0, 0, 0, h, Color.HSVToColor(top), 0xFF000000, Shader.TileMode.CLAMP));
+            c.drawRect(bx, 0, w, h, p);
+            p.setShader(null);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, unit));
+            p.setColor(C_LINE_DIM);
+            c.drawRect(0, 0, padW, h, p);
+            c.drawRect(bx, 0, w, h, p);
+            /* markers */
+            float mx = hsv[0] / 360f * padW, my = (1f - hsv[1]) * h;
+            p.setStrokeWidth(dp(2));
+            p.setColor(0xFF000000);
+            c.drawCircle(mx, my, dp(8), p);
+            p.setColor(0xFFFFFFFF);
+            c.drawCircle(mx, my, dp(6.5f), p);
+            float vy = (1f - hsv[2]) * h;
+            c.drawRect(bx - dp(2), vy - dp(3), w + dp(0), vy + dp(3), p);
+            p.setStyle(Paint.Style.FILL);
         }
 
         @Override public boolean onTouchEvent(MotionEvent ev) {
-            int a;
+            float w = getWidth(), h = getHeight(), padW = w - barW() - dp(8);
             switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN: a = 0; getParent().requestDisallowInterceptTouchEvent(true); break;
-                case MotionEvent.ACTION_MOVE: a = 1; break;
+                case MotionEvent.ACTION_DOWN:
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    Color.colorToHSV(cpCurrent(), hsv);
+                    dragging = true;
+                    target = ev.getX() > padW + dp(2) ? 1 : 0;
+                    /* fall through */
+                case MotionEvent.ACTION_MOVE: {
+                    float x = Math.max(0, Math.min(1, ev.getX() / Math.max(1, padW)));
+                    float y = Math.max(0, Math.min(1, ev.getY() / Math.max(1, h)));
+                    if (target == 0) { hsv[0] = Math.min(359.9f, x * 360f); hsv[1] = 1f - y; }
+                    else hsv[2] = 1f - y;
+                    apply(false);
+                    invalidate();
+                    return true;
+                }
                 case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL: a = 2; break;
-                default: return true;
+                case MotionEvent.ACTION_CANCEL:
+                    apply(true);
+                    dragging = false;
+                    return true;
+                default:
+                    return true;
             }
+        }
+
+        private void apply(boolean force) {
+            int rgb = Color.HSVToColor(hsv) & 0xFFFFFF;
+            if (cpMode != 0) cpStripe = rgb; else cpBase = rgb;
+            for (View v : cpViews) if (v != this) v.invalidate();
             long now = SystemClock.uptimeMillis();
-            if (a == 1 && now - lastMove < 33) return true;
-            if (a == 1) lastMove = now;
-            float fx = ev.getX() / Math.max(1, getWidth()), fy = ev.getY() / Math.max(1, getHeight());
-            fx = Math.max(0f, Math.min(0.9999f, fx));
-            fy = Math.max(0f, Math.min(0.9999f, fy));
-            send(String.format(Locale.US, "fe.mouse %d %d %d %d", id, a, (int) (fx * 10000), (int) (fy * 10000)));
-            return true;
+            if (!force && now - lastSent < 70) return;
+            lastSent = now;
+            send("fe.color " + (cpMode != 0 ? 1 : 0) + " " + rgb);
         }
     }
 
-    /** Visible part of a live view, in this view's coordinates. */
-    private boolean liveRect(LiveView lv, RectF out) {
-        if (!lv.isShown() || lv.getWidth() <= 0) return false;
-        Rect vis = new Rect();
-        if (!lv.getGlobalVisibleRect(vis)) return false;
-        int[] mine = new int[2];                  /* global rects are relative to the window */
-        getLocationInWindow(mine);
-        out.set(vis.left - mine[0], vis.top - mine[1], vis.right - mine[0], vis.bottom - mine[1]);
-        return out.width() > 2 && out.height() > 2;
-    }
+    /** A plain ship silhouette in the base colour with a stripe band. */
+    private final class ShipSwatch extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path hull = new Path(), band = new Path();
 
-    private void syncMirrors() {
-        if (lives.isEmpty() || getWidth() <= 0) return;
-        int[] mine = new int[2];
-        getLocationInWindow(mine);
-        for (LiveView lv : lives) {
-            String key;
-            RectF vis = new RectF();
-            if (liveRect(lv, vis)) {
-                int[] at = new int[2];
-                lv.getLocationInWindow(at);
-                /* the whole box sets the scale; only its visible part is cut out of the menu */
-                float bx = at[0] - mine[0], by = at[1] - mine[1];
-                float bw = lv.getWidth(), bh = lv.getHeight();
-                key = String.format(Locale.US, "%d %d %d %d",
-                    (int) (bx / getWidth() * 10000), (int) (by / getHeight() * 10000),
-                    (int) ((bx + bw) / getWidth() * 10000), (int) ((by + bh) / getHeight() * 10000));
-            } else key = "0 0 0 0";
-            String prev = mirrorSent.get(lv.id);
-            if (!key.equals(prev)) {
-                mirrorSent.put(lv.id, key);
-                send("fe.mirror " + lv.id + " " + key);
-            }
+        ShipSwatch(Context c) { super(c); }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            p.setShader(null);
+            p.setColor(C_CELL_DARK);
+            c.drawRect(0, 0, w, h, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, unit));
+            p.setColor(C_LINE_DIM);
+            c.drawRect(0, 0, w, h, p);
+            p.setStyle(Paint.Style.FILL);
+            float cx = w / 2f, cy = h / 2f, s = Math.min(w, h * 1.6f) * 0.42f;
+            hull.reset();
+            hull.moveTo(cx + s, cy);
+            hull.lineTo(cx - s * 0.55f, cy - s * 0.42f);
+            hull.lineTo(cx - s * 0.85f, cy - s * 0.2f);
+            hull.lineTo(cx - s * 0.7f, cy);
+            hull.lineTo(cx - s * 0.85f, cy + s * 0.2f);
+            hull.lineTo(cx - s * 0.55f, cy + s * 0.42f);
+            hull.close();
+            int base = 0xFF000000 | cpBase, stripe = 0xFF000000 | cpStripe;
+            p.setShader(new LinearGradient(0, cy - s * 0.45f, 0, cy + s * 0.45f,
+                lighten(base, 0.35f), darken(base, 0.45f), Shader.TileMode.CLAMP));
+            c.drawPath(hull, p);
+            p.setShader(null);
+            band.reset();
+            band.moveTo(cx + s * 0.55f, cy - s * 0.06f);
+            band.lineTo(cx - s * 0.6f, cy - s * 0.26f);
+            band.lineTo(cx - s * 0.6f, cy - s * 0.14f);
+            band.lineTo(cx + s * 0.55f, cy + s * 0.02f);
+            band.close();
+            p.setColor(stripe);
+            c.drawPath(band, p);
+            band.reset();
+            band.moveTo(cx + s * 0.55f, cy + s * 0.06f);
+            band.lineTo(cx - s * 0.6f, cy + s * 0.26f);
+            band.lineTo(cx - s * 0.6f, cy + s * 0.14f);
+            band.lineTo(cx + s * 0.55f, cy - s * 0.02f);
+            band.close();
+            c.drawPath(band, p);
+            /* engine glow */
+            p.setShader(new RadialGradient(cx - s * 0.72f, cy, s * 0.22f, 0xCC9FE3FF, 0x009FE3FF, Shader.TileMode.CLAMP));
+            c.drawCircle(cx - s * 0.72f, cy, s * 0.22f, p);
+            p.setShader(null);
         }
     }
 
-    @Override public void draw(Canvas c) {
-        if (lives.isEmpty()) { super.draw(c); return; }
-        c.save();
-        RectF r = new RectF();
-        for (LiveView lv : lives) {
-            if (!liveRect(lv, r)) continue;
-            if (Build.VERSION.SDK_INT >= 26) c.clipOutRect(r);
-            else clipOutOld(c, r);
-        }
-        super.draw(c);
-        c.restore();
+    private static int lighten(int c, float f) {
+        return Color.rgb((int) (Color.red(c) + (255 - Color.red(c)) * f),
+            (int) (Color.green(c) + (255 - Color.green(c)) * f), (int) (Color.blue(c) + (255 - Color.blue(c)) * f));
     }
 
-    @SuppressWarnings("deprecation")
-    private static void clipOutOld(Canvas c, RectF r) {
-        c.clipRect(r, android.graphics.Region.Op.DIFFERENCE);
+    private static int darken(int c, float f) {
+        return Color.rgb((int) (Color.red(c) * (1 - f)), (int) (Color.green(c) * (1 - f)), (int) (Color.blue(c) * (1 - f)));
     }
 
     /* ------------------------------------------------------------------ */
@@ -1309,7 +1596,7 @@ final class FeNative extends FrameLayout {
         t.setText(s);
         t.setTextColor(color);
         t.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(sizeDp));
-        t.setTypeface(bold ? condensed : regular);
+        t.setTypeface(bold ? condensedBold : condensed);
         t.setIncludeFontPadding(false);
         return t;
     }
@@ -1352,37 +1639,239 @@ final class FeNative extends FrameLayout {
         if (im != null) im.hideSoftInputFromWindow(getWindowToken(), 0);
     }
 
-    /** Switch (check box) or radio dot. */
-    private final class Toggle extends View {
-        private final boolean radio;
-        private boolean on;
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /* ------------------------------------------------------------------ */
+    /*  Backdrop: stars, nebula and a turning desert planet               */
+    /* ------------------------------------------------------------------ */
 
-        Toggle(Context c, boolean radio) { super(c); this.radio = radio; }
+    /**
+     * The planet is shaded on the CPU: a procedural desert map (equirectangular,
+     * wrapping in longitude) is looked up through a precomputed sphere
+     * projection, so each frame is only a table walk over a ~280 px square,
+     * scaled up with filtering. Lit from the right, so the left limb fades
+     * into the night side, with a thin blue atmosphere rim and a halo.
+     */
+    private final class Backdrop extends View {
+        private static final int TEX_W = 512, TEX_H = 256, SPH = 280;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private int[] tex;
+        private int[] sphLat, sphLon, sphShade;   /* per sphere pixel; lat < 0 = outside */
+        private int[] frame;
+        private Bitmap planet, sky;
+        private boolean logo;
+        private String version = "";
+        private final RectF dst = new RectF();
+        private long start = SystemClock.uptimeMillis();
+        private Thread builder;
+        private volatile boolean ready;
 
-        void set(boolean v) { if (v != on) { on = v; invalidate(); } }
+        Backdrop(Context c) {
+            super(c);
+            setLayerType(LAYER_TYPE_HARDWARE, null);
+            builder = new Thread(new Runnable() {
+                @Override public void run() { buildPlanet(); ready = true; postInvalidate(); }
+            }, "kharak");
+            builder.setPriority(Thread.MIN_PRIORITY);
+            builder.start();
+        }
+
+        void showLogo(boolean v) { if (v != logo) { logo = v; invalidate(); } }
+
+        void setVersion(String v) {
+            if (v == null) v = "";
+            if (!v.equals(version)) { version = v; invalidate(); }
+        }
+
+        /* --- planet texture ------------------------------------------------ */
+
+        private float[] lattice;
+        private static final int LN = 64;
+
+        private float lat(int x, int y) {
+            x = ((x % LN) + LN) % LN;
+            y = Math.max(0, Math.min(LN - 1, y));
+            return lattice[y * LN + x];
+        }
+
+        /** Value noise, periodic in x with period LN / f. */
+        private float noise(float x, float y) {
+            int xi = (int) Math.floor(x), yi = (int) Math.floor(y);
+            float fx = x - xi, fy = y - yi;
+            fx = fx * fx * (3 - 2 * fx);
+            fy = fy * fy * (3 - 2 * fy);
+            float a = lat(xi, yi), b = lat(xi + 1, yi), c = lat(xi, yi + 1), d = lat(xi + 1, yi + 1);
+            return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+        }
+
+        private float fbm(float u, float v, int oct) {
+            float sum = 0, amp = 0.5f, f = 4;
+            for (int o = 0; o < oct; o++) {
+                /* u in [0,1) wraps: the lattice period is LN, so scale by f <= LN */
+                sum += amp * noise(u * f, v * f * 0.5f + o * 7.3f);
+                f *= 2;
+                amp *= 0.5f;
+            }
+            return sum;
+        }
+
+        private void buildPlanet() {
+            Random r = new Random(1977);
+            lattice = new float[LN * LN];
+            for (int i = 0; i < lattice.length; i++) lattice[i] = r.nextFloat();
+            int[] ramp = { 0xFF3A2414, 0xFF6B4226, 0xFF9C6B3C, 0xFFC4935A, 0xFFDDB57E, 0xFFEFD3A3 };
+            tex = new int[TEX_W * TEX_H];
+            for (int y = 0; y < TEX_H; y++) {
+                float v = (float) y / TEX_H;
+                float polar = Math.abs(v - 0.5f) * 2f;
+                for (int x = 0; x < TEX_W; x++) {
+                    float u = (float) x / TEX_W;
+                    float h = fbm(u, v, 5);
+                    float ridge = 1f - Math.abs(fbm(u + 0.37f, v + 0.21f, 4) * 2f - 1f);
+                    float dunes = 0.5f + 0.5f * (float) Math.sin((u * 140 + h * 9) + v * 30);
+                    float t = h * 0.7f + ridge * 0.25f + dunes * 0.06f - 0.12f;
+                    t += polar * polar * 0.18f;                 /* paler, dustier poles */
+                    t = Math.max(0, Math.min(0.999f, t));
+                    float k = t * (ramp.length - 1);
+                    int i0 = (int) k;
+                    tex[y * TEX_W + x] = mix(ramp[i0], ramp[Math.min(ramp.length - 1, i0 + 1)], k - i0);
+                }
+            }
+            /* sphere projection, lit from the right and slightly in front */
+            float lx = 0.78f, ly = -0.28f, lz = 0.56f;
+            float ll = (float) Math.sqrt(lx * lx + ly * ly + lz * lz);
+            lx /= ll; ly /= ll; lz /= ll;
+            float tilt = 0.32f, ct = (float) Math.cos(tilt), st = (float) Math.sin(tilt);
+            sphLat = new int[SPH * SPH];
+            sphLon = new int[SPH * SPH];
+            sphShade = new int[SPH * SPH];
+            float rad = SPH / 2f - 1;
+            for (int y = 0; y < SPH; y++) {
+                for (int x = 0; x < SPH; x++) {
+                    int i = y * SPH + x;
+                    float nx = (x + 0.5f - SPH / 2f) / rad, ny = (y + 0.5f - SPH / 2f) / rad;
+                    float d2 = nx * nx + ny * ny;
+                    if (d2 > 1f) { sphLat[i] = -1; continue; }
+                    float nz = (float) Math.sqrt(1f - d2);
+                    /* axial tilt: rotate about the view axis */
+                    float tx = nx * ct - ny * st, ty = nx * st + ny * ct;
+                    float latA = (float) Math.asin(Math.max(-1f, Math.min(1f, ty)));
+                    float lonA = (float) Math.atan2(tx, nz);
+                    sphLat[i] = Math.max(0, Math.min(TEX_H - 1, (int) ((latA / Math.PI + 0.5f) * TEX_H)));
+                    sphLon[i] = (int) ((lonA / (2 * Math.PI) + 0.5f) * TEX_W * 16);   /* 1/16 texel */
+                    float diff = nx * lx + ny * ly + nz * lz;
+                    float light = Math.max(0f, diff);
+                    light = (float) Math.pow(light, 0.8f) * 1.08f + 0.035f;
+                    float limb = 0.75f + 0.25f * nz;                    /* limb darkening */
+                    float edge = (float) Math.pow(1f - nz, 3f);         /* atmosphere scatter */
+                    float rim = edge * Math.max(0f, diff + 0.25f) * 1.4f;
+                    sphShade[i] = (Math.min(255, (int) (light * limb * 255)) << 8) | Math.min(255, (int) (rim * 255));
+                }
+            }
+            frame = new int[SPH * SPH];
+            planet = Bitmap.createBitmap(SPH, SPH, Bitmap.Config.ARGB_8888);
+        }
+
+        private int mix(int a, int b, float t) {
+            int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+            int br = (b >> 16) & 255, bgc = (b >> 8) & 255, bb = b & 255;
+            return 0xFF000000 | ((int) (ar + (br - ar) * t) << 16) | ((int) (ag + (bgc - ag) * t) << 8) | (int) (ab + (bb - ab) * t);
+        }
+
+        private void shadePlanet(float turn) {
+            int off = (int) (turn * TEX_W * 16);
+            int wrap = TEX_W * 16;
+            for (int i = 0; i < frame.length; i++) {
+                int la = sphLat[i];
+                if (la < 0) { frame[i] = 0; continue; }
+                int lo = ((sphLon[i] + off) % wrap + wrap) % wrap >> 4;
+                int c = tex[la * TEX_W + lo];
+                int s = sphShade[i];
+                int light = s >> 8, rim = s & 255;
+                int rr = (((c >> 16) & 255) * light >> 8) + (rim * 70 >> 8);
+                int gg = (((c >> 8) & 255) * light >> 8) + (rim * 140 >> 8);
+                int bb = ((c & 255) * light >> 8) + (rim * 230 >> 8);
+                frame[i] = 0xFF000000 | (Math.min(255, rr) << 16) | (Math.min(255, gg) << 8) | Math.min(255, bb);
+            }
+            planet.setPixels(frame, 0, SPH, 0, 0, SPH, SPH);
+        }
+
+        /* --- sky ----------------------------------------------------------- */
+
+        @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+            if (w <= 0 || h <= 0) return;
+            int sw = Math.max(1, w / 2), sh = Math.max(1, h / 2);
+            sky = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(sky);
+            c.drawColor(0xFF020407);
+            Paint q = new Paint(Paint.ANTI_ALIAS_FLAG);
+            Random r = new Random(42);
+            /* nebula: a few soft clouds, cold blue and a faint warm one */
+            int[] cols = { 0x3A1E4E7A, 0x2A2A6A8A, 0x22704A30, 0x281A3050 };
+            for (int i = 0; i < 9; i++) {
+                float cx = sw * (0.35f + r.nextFloat() * 0.65f), cy = sh * r.nextFloat();
+                float rad = Math.max(sw, sh) * (0.18f + r.nextFloat() * 0.3f);
+                int col = cols[i % cols.length];
+                q.setShader(new RadialGradient(cx, cy, rad, col, col & 0x00FFFFFF, Shader.TileMode.CLAMP));
+                c.drawCircle(cx, cy, rad, q);
+            }
+            q.setShader(null);
+            for (int i = 0; i < sw * sh / 900; i++) {
+                float x = r.nextFloat() * sw, y = r.nextFloat() * sh;
+                float b = r.nextFloat();
+                int a = (int) (60 + 195 * b * b);
+                q.setColor(Color.argb(a, 200 + r.nextInt(55), 210 + r.nextInt(45), 255));
+                c.drawCircle(x, y, b > 0.96f ? 1.1f : 0.55f, q);
+            }
+        }
+
+        /* --- frame --------------------------------------------------------- */
 
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
-            if (radio) {
-                float r = Math.min(w, h) / 2f;
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(Math.max(2f, unit * 2));
-                p.setColor(on ? C_CYAN : C_MUTED);
-                c.drawCircle(w / 2f, h / 2f, r - unit * 2, p);
-                if (on) {
-                    p.setStyle(Paint.Style.FILL);
-                    c.drawCircle(w / 2f, h / 2f, r * 0.45f, p);
-                }
-                return;
+            if (sky != null) {
+                dst.set(0, 0, w, h);
+                c.drawBitmap(sky, null, dst, p);
+            } else c.drawColor(0xFF020407);
+
+            float R = Math.min(h * 0.40f, w * 0.30f);
+            float cx = logo ? w * 0.28f : w * 0.5f, cy = h * 0.56f;
+            if (!logo) R = Math.min(h * 0.46f, w * 0.36f);
+
+            /* halo */
+            p.setShader(new RadialGradient(cx, cy, R * 1.25f,
+                new int[] { 0x00000000, 0x00000000, 0x553C8CC8, 0x00285A8C },
+                new float[] { 0f, 0.78f, 0.81f, 1f }, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, R * 1.25f, p);
+            p.setShader(null);
+
+            if (ready) {
+                float turn = ((SystemClock.uptimeMillis() - start) % 240000L) / 240000f;
+                shadePlanet(turn);
+                dst.set(cx - R, cy - R, cx + R, cy + R);
+                c.drawBitmap(planet, null, dst, p);
+                postInvalidateDelayed(50);
             }
-            float r = h / 2f;
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(on ? 0xFF1F7F88 : 0xFF1A2C31);
-            c.drawRoundRect(0, 0, w, h, r, r, p);
-            p.setColor(on ? C_BRIGHT : C_MUTED);
-            float cx = on ? w - r : r;
-            c.drawCircle(cx, r, r - unit * 4, p);
+
+            if (logo) {
+                float size = Math.min(h * 0.12f, w * 0.075f);
+                p.setTextSize(size);
+                p.setTypeface(Typeface.create("sans-serif", Typeface.BOLD_ITALIC));
+                p.setLetterSpacing(0.12f);
+                float x = w * 0.05f, y = h * 0.06f + size;
+                p.setShader(new LinearGradient(0, y - size, 0, y, 0xFFE8F6FF, 0xFF4F9FD6, Shader.TileMode.CLAMP));
+                p.setShadowLayer(size * 0.35f, 0, 0, 0xCC2F86D8);
+                c.drawText("HOMEWORLD", x, y, p);
+                p.clearShadowLayer();
+                p.setShader(null);
+                p.setLetterSpacing(0f);
+            }
+            if (!version.isEmpty()) {
+                p.setTypeface(condensed);
+                p.setTextSize(dp(12));
+                p.setColor(C_DIM);
+                p.setTextAlign(Paint.Align.RIGHT);
+                c.drawText(version, w - dp(14), h - dp(10), p);
+                p.setTextAlign(Paint.Align.LEFT);
+            }
         }
     }
 }
