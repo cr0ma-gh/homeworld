@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HUD v2 icon (original artwork) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="26dp" android:height="22dp"
+    android:viewportWidth="26" android:viewportHeight="22">
+    <path android:pathData="M5,11a8,8 0,1 0,16,0a8,8 0,1 0,-16,0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path android:pathData="M11.2,11a1.8,1.8 0,1 0,3.6,0a1.8,1.8 0,1 0,-3.6,0"
+        android:fillColor="#FFFFFFFF" />
+</vector>

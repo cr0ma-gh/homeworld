@@ -33,13 +33,14 @@ import org.libsdl.app.SDLActivity;
 
 /**
  * Homeworld for Android. Subclasses SDLActivity to load the native engine and
- * lays the touch HUD over the game view:
+ * lays the touch HUD (v2, tactical layout) over the game view:
  *
- *   top-left     game menu + selection summary (count, types, health)
- *   top-right    Build / Research / Launch, RU, Sensors Manager, Pause
- *   left         control groups 1-4 (tap: select, hold: assign) and "+"
- *   bottom-right action cluster: MOVE (primary), ATK, GRD, FRM, DCK, TAC
- *   move mode    banner, altitude slider, Cancel / Confirm move
+ *   top          menu emblem, Fleet view / Mothership, RU, Build / Research / Launch
+ *   left         Sensors, Pause, Help; tactics (aggressive / evasive / neutral)
+ *   bottom-left  selection chips, formation bar
+ *   bottom       camera disc (focus selection), hotkey groups 1-10
+ *   bottom-right 6x2 command grid
+ *   move mode    banner, altitude slider, Cancel / Confirm
  *
  * Selection and camera are direct-touch gestures handled natively
  * (src/SDL/gok_touch.c). The HUD polls a native snapshot of the game state and
@@ -52,23 +53,38 @@ public class HomeworldActivity extends SDLActivity {
     private static final int SDLK_ESCAPE = 27;
     private static final int SDLK_SPACE  = ' ';
     private static final int SDLK_LCTRL  = (1 << 30) | 224;
+    private static final int SDLK_LALT   = (1 << 30) | 226;
+    private static final int SDLK_F1     = (1 << 30) | 58;    /* fleet view          */
     private static final int SDLK_F2     = (1 << 30) | 59;   /* tactics: evasive    */
     private static final int SDLK_F3     = (1 << 30) | 60;   /* tactics: neutral    */
     private static final int SDLK_F4     = (1 << 30) | 61;   /* tactics: aggressive */
 
     private static final int TAP_NORMAL = 0, TAP_ATTACK = 1, TAP_GUARD = 2;
 
-    /* Palette (matches the design). */
-    private static final int C_TEXT      = 0xFFE6EBF2;
-    private static final int C_MUTED     = 0xFFA9B6C8;
-    private static final int C_BORDER    = 0xFF2A3444;
-    private static final int C_PANEL     = 0xD10E131C;   /* 82% */
-    private static final int C_AMBER     = 0xFFF2A541;
-    private static final int C_AMBER_INK = 0xFF1A1206;
-    private static final int C_CYAN      = 0xFF5CC8E6;
-    private static final int C_CYAN_INK  = 0xFF061418;
-    private static final int C_ENEMY     = 0xFFFF8A3D;
-    private static final int C_ENEMY_INK = 0xFF1A0E06;
+    /* Native order ids (gok_touch.c GOK_CMD_*); formations are 0..6. */
+    private static final int CMD_HARVEST = 10, CMD_RETIRE = 11, CMD_SCUTTLE = 12,
+                             CMD_DOCK = 13, CMD_STOP = 14, CMD_LAUNCH = 15;
+
+    /* Tactics values reported by the engine (TacticsType). */
+    private static final int TAC_EVASIVE = 0, TAC_NEUTRAL = 1, TAC_AGGRESSIVE = 2;
+
+    /* Palette (matches the v2 design). */
+    private static final int C_TEXT      = 0xFFCFE7EA;
+    private static final int C_BRIGHT    = 0xFFF2F6F7;
+    private static final int C_MUTED     = 0xFF9FB8BD;
+    private static final int C_DIM       = 0xFF8FA3A8;
+    private static final int C_CYAN      = 0xFF5FD3DE;
+    private static final int C_CYAN_SOFT = 0xFF9BE7EE;
+    private static final int C_LINE      = 0xFF2D6B74;
+    private static final int C_FRAME     = 0xFF1E4A52;
+    private static final int C_CELL_EDGE = 0xFF16343A;
+    private static final int C_PANEL     = 0xD1061016;   /* 82% */
+    private static final int C_CELL      = 0xB3040A0E;
+    private static final int C_SEL_FILL  = 0x295FD3DE;
+    private static final int C_RED       = 0xFFE5533D;
+    private static final int C_GREEN     = 0xFF4CCB5A;
+    private static final int C_GREEN_INK = 0xFF04120A;
+    private static final int C_INK       = 0xFF04070C;
 
     public native void nativeInjectSDLKey(int sdlKey, boolean down);
     public native void nativeInjectSDLMouseButton(int sdlBtn, boolean down);
@@ -77,28 +93,35 @@ public class HomeworldActivity extends SDLActivity {
     public native void nativeMoveCancel();
     public native void nativeSetMoveAltitude(float frac);
     public native void nativeSetTapMode(int mode);
+    public native void nativeCommand(int cmd);
     public native boolean nativeIsInMenu();
     public native String nativeGetHudState();
 
     private float density = 1f;
+    private float scale = 1f;       /* HUD laid out for 915x412 dp, shrunk to fit */
     private final Handler ui = new Handler();
     private boolean destroyed = false;
 
     /* HUD views */
     private FrameLayout hud;
-    private View topLeft, groupRail, cluster, hintPill;
+    private final List<View> gameViews = new ArrayList<View>();   /* hidden in move mode */
+    private View hintPill, chipRow;
     private View moveBanner, altitudePanel, moveCancel, moveConfirm;
-    private TextView selCount, selSummary, ruText;
+    private TextView ruText;
+    private LinearLayout chips;
     private View healthFill;
     private ImageView pauseIcon;
     private final List<TextView> groupButtons = new ArrayList<TextView>();
-    private TextView atkButton, grdButton;
+    private final View[] tacticButtons = new View[3];
+    private final View[] formationButtons = new View[7];
+    private View atkCell, grdCell;
     private AltitudeSlider altitudeSlider;
 
     /* HUD state */
     private String lastHud = null;
     private boolean inMenu = true, moveMode = false, paused = false;
     private int groupMask = 0, activeGroup = 0, tapMode = TAP_NORMAL;
+    private int tactics = -1, formation = -1;
     private boolean hintShown = false;
 
     /* Keys held down by the HUD, released when it hides or the app pauses so
@@ -126,7 +149,11 @@ public class HomeworldActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         /* Game data was installed by LauncherActivity before we got here. */
         super.onCreate(savedInstanceState);
-        density = getResources().getDisplayMetrics().density;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        density = dm.density;
+        float longDp  = Math.max(dm.widthPixels, dm.heightPixels) / density;
+        float shortDp = Math.min(dm.widthPixels, dm.heightPixels) / density;
+        scale = Math.min(1f, Math.min(longDp / 915f, shortDp / 412f));
 
         Window w = getWindow();
         if (w != null) {
@@ -239,19 +266,23 @@ public class HomeworldActivity extends SDLActivity {
         ui.postDelayed(new Runnable() { @Override public void run() { keyUp(key); } }, 60);
     }
 
-    /** Ctrl + key (control-group assignment). */
-    private void tapCtrlKey(final int key) {
-        keyDown(SDLK_LCTRL);
-        keyDown(key);
-        ui.postDelayed(new Runnable() { @Override public void run() {
-            keyUp(key);
-            keyUp(SDLK_LCTRL);
-        } }, 60);
-    }
-
     private void releaseHeldKeys() {
         Integer[] held = heldKeys.toArray(new Integer[0]);
         for (Integer k : held) keyUp(k);
+    }
+
+    /** Modifier + key (Ctrl: assign a group, Alt: focus the mothership). */
+    private void tapModKey(final int mod, final int key) {
+        keyDown(mod);
+        keyDown(key);
+        ui.postDelayed(new Runnable() { @Override public void run() {
+            keyUp(key);
+            keyUp(mod);
+        } }, 60);
+    }
+
+    private void command(int cmd) {
+        try { nativeCommand(cmd); } catch (Throwable t) { Log.e("GoK", "command", t); }
     }
 
     private void setTapMode(int mode) {
@@ -264,24 +295,28 @@ public class HomeworldActivity extends SDLActivity {
     /*  HUD construction                                                   */
     /* ------------------------------------------------------------------ */
 
-    private int dp(float v) { return Math.round(v * density); }
+    /** Layout unit: the design's px at 915x412 dp, scaled down on smaller screens. */
+    private int dp(float v) { return Math.round(v * density * scale); }
 
-    private GradientDrawable panelBg(int fill, int stroke, float radiusDp, boolean dashed) {
+    private GradientDrawable panelBg(int fill, int stroke, float radiusDp) {
         GradientDrawable g = new GradientDrawable();
         g.setShape(GradientDrawable.RECTANGLE);
         g.setCornerRadius(dp(radiusDp));
         g.setColor(fill);
-        if (dashed) g.setStroke(dp(1), stroke, dp(4), dp(3));
-        else        g.setStroke(dp(1), stroke);
+        if (stroke != 0) g.setStroke(Math.max(1, dp(1)), stroke);
         return g;
     }
 
-    private GradientDrawable circleBg(int fill, int stroke, float strokeDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(fill);
-        g.setStroke(dp(strokeDp), stroke);
-        return g;
+    /** A bottom-ruled strip (the thin line under the top tabs). */
+    private android.graphics.drawable.Drawable ruleBg(int fill) {
+        GradientDrawable line = new GradientDrawable();
+        line.setColor(C_LINE);
+        GradientDrawable body = new GradientDrawable();
+        body.setColor(fill);
+        android.graphics.drawable.LayerDrawable ld =
+            new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] { line, body });
+        ld.setLayerInset(1, 0, 0, 0, Math.max(1, dp(1)));
+        return ld;
     }
 
     private FrameLayout.LayoutParams at(int w, int h, int gravity, int x, int y) {
@@ -291,35 +326,16 @@ public class HomeworldActivity extends SDLActivity {
         return lp;
     }
 
-    private TextView label(String text, float sp, int color, boolean bold) {
+    private TextView label(String text, float size, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextSize(sp);
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(size));
         t.setTextColor(color);
-        t.setTypeface(Typeface.create(bold ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        t.setTypeface(Typeface.create(bold ? "sans-serif-condensed-medium" : "sans-serif-condensed",
+            Typeface.NORMAL));
         t.setIncludeFontPadding(false);
         t.setSingleLine(true);
         return t;
-    }
-
-    private ImageView icon(int res, int color, int sizeDp) {
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(res);
-        iv.setImageTintList(ColorStateList.valueOf(color));
-        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
-        return iv;
-    }
-
-    /** Square icon button with the panel look. */
-    private FrameLayout iconButton(int res, String description, View.OnClickListener l) {
-        FrameLayout b = new FrameLayout(this);
-        b.setBackground(panelBg(C_PANEL, C_BORDER, 12, false));
-        ImageView iv = icon(res, C_TEXT, 20);
-        b.addView(iv, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-        b.setContentDescription(description);
-        b.setClickable(true);
-        b.setOnClickListener(withHaptics(l));
-        return b;
     }
 
     private View.OnClickListener withHaptics(final View.OnClickListener l) {
@@ -337,6 +353,48 @@ public class HomeworldActivity extends SDLActivity {
         };
     }
 
+    private View.OnClickListener cmdClick(final int cmd) {
+        return new View.OnClickListener() {
+            @Override public void onClick(View v) { command(cmd); }
+        };
+    }
+
+    /** Icon cell. tint = 0 keeps the drawable's own colours. */
+    private FrameLayout cell(int res, int tint, int iconDp, String description,
+                             View.OnClickListener l) {
+        FrameLayout b = new FrameLayout(this);
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        if (tint != 0) iv.setImageTintList(ColorStateList.valueOf(tint));
+        b.addView(iv, new FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER));
+        b.setContentDescription(description);
+        b.setClickable(true);
+        if (l != null) b.setOnClickListener(withHaptics(l));
+        return b;
+    }
+
+    /** Framed strip that holds a row or column of cells. */
+    private LinearLayout strip(boolean vertical) {
+        LinearLayout s = new LinearLayout(this);
+        s.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        s.setPadding(dp(2), dp(2), dp(2), dp(2));
+        s.setBackground(panelBg(C_PANEL, C_FRAME, 10));
+        return s;
+    }
+
+    private void addCell(LinearLayout strip, View v, int w, int h, int gap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(w), dp(h));
+        if (strip.getChildCount() > 0) {
+            if (strip.getOrientation() == LinearLayout.VERTICAL) lp.topMargin = dp(gap);
+            else lp.leftMargin = dp(gap);
+        }
+        strip.addView(v, lp);
+    }
+
+    private void styleSelectable(View v, boolean on) {
+        v.setBackground(on ? panelBg(C_SEL_FILL, C_CYAN, 8) : panelBg(Color.TRANSPARENT, 0, 8));
+    }
+
     private void buildHud() {
         hud = new FrameLayout(this);
         /* The container never consumes touches: empty areas fall through to
@@ -344,57 +402,19 @@ public class HomeworldActivity extends SDLActivity {
         mLayout.addView(hud, new android.widget.RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        buildTopLeft();
-        buildTopRight();
-        buildGroupRail();
-        buildCluster();
+        buildTop();
+        buildLeft();
+        buildSelection();
+        buildFormations();
+        buildCameraAndGroups();
+        buildCommandGrid();
         buildHint();
         buildMoveMode();
     }
 
-    private void buildTopLeft() {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-
-        row.addView(iconButton(R.drawable.ic_hud_menu, "Game menu", keyClick(SDLK_ESCAPE)),
-            new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        LinearLayout pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(14), 0, dp(14), 0);
-        pill.setBackground(panelBg(C_PANEL, C_BORDER, 12, false));
-        selCount = label("", 15, C_AMBER, true);
-        selSummary = label("", 12, C_MUTED, false);
-        selSummary.setMaxWidth(dp(260));
-        selSummary.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        FrameLayout healthBar = new FrameLayout(this);
-        healthBar.setBackground(panelBg(C_BORDER, C_BORDER, 2, false));
-        healthFill = new View(this);
-        healthFill.setBackground(panelBg(C_CYAN, C_CYAN, 2, false));
-        healthBar.addView(healthFill, new FrameLayout.LayoutParams(0, dp(4)));
-        pill.addView(selCount);
-        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sl.leftMargin = dp(10);
-        pill.addView(selSummary, sl);
-        LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(dp(60), dp(4));
-        hl.leftMargin = dp(10);
-        pill.addView(healthBar, hl);
-
-        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-        pl.leftMargin = dp(8);
-        row.addView(pill, pl);
-        topLeft = pill;   /* the summary pill hides when nothing is selected */
-
-        hud.addView(row, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
-            Gravity.TOP | Gravity.LEFT, dp(20), dp(14)));
-    }
-
-    private TextView pillText(String text, View.OnClickListener l) {
-        TextView t = label(text, 13, C_TEXT, true);
+    private TextView tab(String text, View.OnClickListener l) {
+        TextView t = label(text, 14, C_TEXT, true);
+        t.setLetterSpacing(0.08f);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(12), 0, dp(12), 0);
         t.setClickable(true);
@@ -402,69 +422,225 @@ public class HomeworldActivity extends SDLActivity {
         return t;
     }
 
-    private void buildTopRight() {
+    private LinearLayout tabStrip() {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(ruleBg(0x99061016));
+        return row;
+    }
 
-        /* Managers: Build (B), Research (R), Launch (L). */
-        LinearLayout managers = new LinearLayout(this);
-        managers.setOrientation(LinearLayout.HORIZONTAL);
-        managers.setBackground(panelBg(C_PANEL, C_BORDER, 12, false));
-        managers.addView(pillText("Build", keyClick('b')),
-            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
-        managers.addView(pillText("Research", keyClick('r')),
-            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
-        managers.addView(pillText("Launch", keyClick('l')),
-            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
-        row.addView(managers);
+    private void buildTop() {
+        /* Emblem: game menu */
+        FrameLayout emblem = cell(R.drawable.ic_v2_emblem, C_CYAN, 38, "Game menu", keyClick(SDLK_ESCAPE));
+        emblem.setBackground(panelBg(C_PANEL, C_FRAME, 12));
+        hud.addView(emblem, at(dp(56), dp(56), Gravity.TOP | Gravity.LEFT, dp(12), dp(12)));
+        gameViews.add(emblem);
 
+        /* Camera views */
+        LinearLayout left = tabStrip();
+        left.addView(tab("FLEET VIEW", keyClick(SDLK_F1)),
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        left.addView(tab("MOTHERSHIP", new View.OnClickListener() {
+            @Override public void onClick(View v) { tapModKey(SDLK_LALT, 'm'); }
+        }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        hud.addView(left, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40),
+            Gravity.TOP | Gravity.LEFT, dp(78), dp(12)));
+        gameViews.add(left);
+
+        /* Resource units */
         LinearLayout ru = new LinearLayout(this);
         ru.setOrientation(LinearLayout.HORIZONTAL);
         ru.setGravity(Gravity.CENTER_VERTICAL);
         ru.setPadding(dp(14), 0, dp(14), 0);
-        ru.setBackground(panelBg(C_PANEL, C_BORDER, 12, false));
-        TextView ruLabel = label("RU", 11, C_MUTED, false);
-        ruLabel.setLetterSpacing(0.08f);
-        ruText = label("0", 16, C_TEXT, true);
-        ru.addView(ruLabel);
+        ru.setBackground(ruleBg(0x99061016));
+        ImageView ruIcon = new ImageView(this);
+        ruIcon.setImageResource(R.drawable.ic_v2_cmd_harvest);
+        ru.addView(ruIcon, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        TextView ruLabel = label("RESOURCE UNITS", 13, C_MUTED, true);
+        ruLabel.setLetterSpacing(0.1f);
         LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rl.leftMargin = dp(8);
-        ru.addView(ruText, rl);
-        LinearLayout.LayoutParams rul = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-        rul.leftMargin = dp(8);
-        row.addView(ru, rul);
+        rl.leftMargin = dp(10);
+        ru.addView(ruLabel, rl);
+        ruText = label("0", 16, C_BRIGHT, true);
+        LinearLayout.LayoutParams rv = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rv.leftMargin = dp(10);
+        ru.addView(ruText, rv);
+        hud.addView(ru, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32),
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(12)));
+        gameViews.add(ru);
 
-        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(dp(44), dp(44));
-        bl.leftMargin = dp(8);
-        row.addView(iconButton(R.drawable.ic_hud_sensors, "Sensors manager", keyClick(SDLK_SPACE)), bl);
-
-        FrameLayout pause = iconButton(R.drawable.ic_hud_pause, "Pause", keyClick('p'));
-        pauseIcon = (ImageView) pause.getChildAt(0);
-        LinearLayout.LayoutParams pl2 = new LinearLayout.LayoutParams(dp(44), dp(44));
-        pl2.leftMargin = dp(8);
-        row.addView(pause, pl2);
-
-        hud.addView(row, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
-            Gravity.TOP | Gravity.RIGHT, dp(20), dp(14)));
+        /* Managers: Build (B), Research (R), Launch (L) */
+        LinearLayout right = tabStrip();
+        right.addView(tab("BUILD", keyClick('b')),
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        right.addView(tab("RESEARCH", keyClick('r')),
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        right.addView(tab("LAUNCH", cmdClick(CMD_LAUNCH)),
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        hud.addView(right, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40),
+            Gravity.TOP | Gravity.RIGHT, dp(12), dp(12)));
+        gameViews.add(right);
     }
 
-    private void buildGroupRail() {
-        LinearLayout rail = new LinearLayout(this);
-        rail.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 1; i <= 4; i++) {
+    private void buildLeft() {
+        /* Sensors / Pause / Help */
+        LinearLayout rail = strip(true);
+        addCell(rail, cell(R.drawable.ic_v2_sensors, C_CYAN, 26, "Sensors manager", keyClick(SDLK_SPACE)), 44, 44, 2);
+        FrameLayout pause = cell(R.drawable.ic_hud_pause, C_CYAN, 22, "Pause", keyClick('p'));
+        pauseIcon = (ImageView) pause.getChildAt(0);
+        addCell(rail, pause, 44, 44, 2);
+        addCell(rail, cell(R.drawable.ic_v2_help, C_CYAN, 26, "Gesture help", new View.OnClickListener() {
+            @Override public void onClick(View v) { showHint(); }
+        }), 44, 44, 2);
+        hud.addView(rail, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.LEFT, dp(12), dp(72)));
+        gameViews.add(rail);
+
+        /* Tactics: aggressive (F4) / evasive (F2) / neutral (F3) */
+        LinearLayout tac = strip(true);
+        int[] icons = { R.drawable.ic_v2_tac_agg, R.drawable.ic_v2_tac_eva, R.drawable.ic_v2_tac_neu };
+        String[] names = { "Aggressive tactics", "Evasive tactics", "Neutral tactics" };
+        final int[] keys = { SDLK_F4, SDLK_F2, SDLK_F3 };
+        final int[] values = { TAC_AGGRESSIVE, TAC_EVASIVE, TAC_NEUTRAL };
+        for (int i = 0; i < 3; i++) {
+            final int k = i;
+            FrameLayout c = cell(icons[i], 0, 26, names[i], new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    tapKey(keys[k]);
+                    tactics = values[k];          /* optimistic; the poll confirms */
+                    styleTactics();
+                }
+            });
+            tacticButtons[i] = c;
+            addCell(tac, c, 44, 40, 2);
+        }
+        hud.addView(tac, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.LEFT, dp(12), dp(220)));
+        gameViews.add(tac);
+        styleTactics();
+    }
+
+    private void styleTactics() {
+        int[] values = { TAC_AGGRESSIVE, TAC_EVASIVE, TAC_NEUTRAL };
+        for (int i = 0; i < 3; i++) styleSelectable(tacticButtons[i], tactics == values[i]);
+    }
+
+    /** Selection chips ("x10 Interceptor") with the fleet health under them. */
+    private void buildSelection() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(4), dp(4), dp(4), dp(4));
+        box.setBackground(panelBg(C_PANEL, C_FRAME, 10));
+        chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(chips, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        FrameLayout bar = new FrameLayout(this);
+        bar.setBackground(panelBg(C_FRAME, 0, 2));
+        healthFill = new View(this);
+        healthFill.setBackground(panelBg(C_GREEN, 0, 2));
+        bar.addView(healthFill, new FrameLayout.LayoutParams(0, dp(3)));
+        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+        bl.topMargin = dp(4);
+        box.addView(bar, bl);
+        chipRow = box;
+        hud.addView(box, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.LEFT, dp(68), dp(66)));
+        gameViews.add(box);
+    }
+
+    private void setChips(String summary) {
+        chips.removeAllViews();
+        /* summary: "10 Interceptor · 7 Corvette +2 more" */
+        String more = null;
+        int plus = summary.lastIndexOf(" +");
+        if (plus >= 0 && summary.endsWith(" more")) {
+            more = summary.substring(plus + 1, summary.length() - 5).trim();
+            summary = summary.substring(0, plus);
+        }
+        for (String part : summary.split("·")) {
+            String p = part.trim();
+            if (p.length() == 0) continue;
+            int sp = p.indexOf(' ');
+            String n = sp > 0 ? p.substring(0, sp) : p;
+            String name = sp > 0 ? p.substring(sp + 1) : "";
+            TextView chip = label(name.toUpperCase(java.util.Locale.ROOT) + "  ×" + n, 13, C_TEXT, true);
+            chip.setLetterSpacing(0.04f);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(10), 0, dp(10), 0);
+            chip.setMaxWidth(dp(150));
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            chip.setBackground(panelBg(0x145FD3DE, C_LINE, 8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            if (chips.getChildCount() > 0) lp.leftMargin = dp(6);
+            chips.addView(chip, lp);
+        }
+        if (more != null) {
+            TextView m = label(more, 13, C_MUTED, true);
+            m.setGravity(Gravity.CENTER_VERTICAL);
+            m.setPadding(dp(8), 0, dp(4), 0);
+            chips.addView(m, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+        }
+    }
+
+    private void buildFormations() {
+        LinearLayout bar = strip(false);
+        int[] icons = { R.drawable.ic_v2_frm_delta, R.drawable.ic_v2_frm_broad, R.drawable.ic_v2_frm_x,
+                        R.drawable.ic_v2_frm_claw, R.drawable.ic_v2_frm_wall, R.drawable.ic_v2_frm_sphere,
+                        R.drawable.ic_v2_frm_custom };
+        String[] names = { "Delta formation", "Broad formation", "X formation", "Claw formation",
+                           "Wall formation", "Sphere formation", "Custom formation" };
+        for (int i = 0; i < 7; i++) {
+            final int f = i;
+            FrameLayout c = cell(icons[i], C_CYAN, 26, names[i], new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    command(f);
+                    formation = f;                /* optimistic; the poll confirms */
+                    styleFormations();
+                }
+            });
+            formationButtons[i] = c;
+            addCell(bar, c, 38, 44, 2);
+        }
+        hud.addView(bar, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.LEFT, dp(12), dp(10)));
+        gameViews.add(bar);
+        styleFormations();
+    }
+
+    private void styleFormations() {
+        for (int i = 0; i < 7; i++) styleSelectable(formationButtons[i], formation == i);
+    }
+
+    private void buildCameraAndGroups() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        CameraDisc disc = new CameraDisc(this);
+        disc.setContentDescription("Focus camera on selection");
+        disc.setClickable(true);
+        disc.setOnClickListener(withHaptics(keyClick('f')));
+        col.addView(disc, new LinearLayout.LayoutParams(dp(156), dp(56)));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 1; i <= 10; i++) {
             final int n = i;
-            final TextView b = label(String.valueOf(n), 15, C_TEXT, true);
+            final int key = '0' + (n % 10);
+            final TextView b = label(String.valueOf(n), 20, C_DIM, true);
             b.setGravity(Gravity.CENTER);
             b.setClickable(true);
             b.setLongClickable(true);
-            b.setContentDescription("Control group " + n);
+            b.setContentDescription("Hotkey group " + n);
             b.setOnClickListener(withHaptics(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     activeGroup = n;
-                    tapKey('0' + n);                 /* select (twice: focus) */
+                    tapKey(key);                     /* select (twice: focus) */
                     styleGroups();
                 }
             }));
@@ -472,41 +648,29 @@ public class HomeworldActivity extends SDLActivity {
                 @Override public boolean onLongClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     activeGroup = n;
-                    tapCtrlKey('0' + n);             /* assign the selection */
+                    tapModKey(SDLK_LCTRL, key);      /* assign the selection */
                     styleGroups();
                     return true;
                 }
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(44));
-            if (i > 1) lp.topMargin = dp(8);
-            rail.addView(b, lp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(26), dp(44));
+            if (i > 1) lp.leftMargin = dp(3);
+            row.addView(b, lp);
             groupButtons.add(b);
         }
-        TextView add = label("+", 20, C_MUTED, false);
-        add.setGravity(Gravity.CENTER);
-        add.setBackground(panelBg(Color.TRANSPARENT, 0xFF3A4658, 12, true));
-        add.setClickable(true);
-        add.setContentDescription("Assign selection to a new control group");
-        add.setOnClickListener(withHaptics(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                for (int n = 1; n <= 9; n++) {       /* first empty group */
-                    if ((groupMask & (1 << (n - 1))) == 0) {
-                        activeGroup = n;
-                        tapCtrlKey('0' + n);
-                        styleGroups();
-                        return;
-                    }
-                }
-            }
-        }));
-        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(dp(48), dp(44));
-        al.topMargin = dp(8);
-        rail.addView(add, al);
+        LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rl.topMargin = dp(4);
+        col.addView(row, rl);
 
-        groupRail = rail;
+        /* Centred between the formation bar (ends at 336) and the grid (starts
+           at 915 - 280): the free span's midpoint, relative to screen centre. */
+        FrameLayout.LayoutParams lp = at(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, dp(8));
+        lp.leftMargin = dp(28);
+        hud.addView(col, lp);
+        gameViews.add(col);
         styleGroups();
-        hud.addView(rail, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP | Gravity.LEFT, dp(20), dp(74)));
     }
 
     private void styleGroups() {
@@ -515,125 +679,95 @@ public class HomeworldActivity extends SDLActivity {
             TextView b = groupButtons.get(i);
             boolean used = (groupMask & (1 << i)) != 0;
             if (n == activeGroup && used) {
-                b.setBackground(panelBg(0x29F2A541, C_AMBER, 12, false));
-                b.setTextColor(C_AMBER);
+                b.setBackground(panelBg(C_CYAN_SOFT, C_CYAN, 6));
+                b.setTextColor(C_INK);
+            } else if (used) {
+                b.setBackground(panelBg(0x2E5FD3DE, C_CYAN, 6));
+                b.setTextColor(C_BRIGHT);
             } else {
-                b.setBackground(panelBg(C_PANEL, used ? 0xFF4A5A70 : C_BORDER, 12, false));
-                b.setTextColor(used ? C_TEXT : 0xFF8592A5);
+                b.setBackground(null);
+                b.setTextColor(C_DIM);
             }
         }
     }
 
-    /** A round 56dp action button: short code over a small label. */
-    private TextView actionButton(String shortName, String name, int rightDp, int bottomDp,
-                                  FrameLayout parent, View.OnClickListener l) {
-        TextView b = new TextView(this);
-        android.text.SpannableString s =
-            new android.text.SpannableString(shortName + "\n" + name.toUpperCase(java.util.Locale.ROOT));
-        s.setSpan(new android.text.style.RelativeSizeSpan(0.62f), shortName.length() + 1, s.length(), 0);
-        b.setText(s);
-        b.setTextSize(13);
-        b.setGravity(Gravity.CENTER);
-        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        b.setIncludeFontPadding(false);
-        b.setClickable(true);
-        b.setContentDescription(name);
-        if (l != null) b.setOnClickListener(withHaptics(l));
-        parent.addView(b, at(dp(56), dp(56), Gravity.BOTTOM | Gravity.RIGHT, dp(rightDp), dp(bottomDp)));
-        return b;
+    private FrameLayout gridCell(int res, String name, View.OnClickListener l) {
+        FrameLayout c = cell(res, 0, 28, name, l);
+        c.setBackground(panelBg(C_CELL, C_CELL_EDGE, 8));
+        return c;
     }
 
-    private void styleIdleAction(TextView b, boolean attackTint) {
-        b.setBackground(circleBg(0xDB0E131C, attackTint ? 0xFF7A4424 : C_BORDER, 1));
-        b.setTextColor(attackTint ? 0xFFFFB27D : C_TEXT);
+    private void buildCommandGrid() {
+        android.widget.GridLayout grid = new android.widget.GridLayout(this);
+        grid.setColumnCount(6);
+        grid.setPadding(dp(2), dp(2), dp(2), dp(2));
+        grid.setBackground(panelBg(C_PANEL, C_FRAME, 10));
+
+        atkCell = gridCell(R.drawable.ic_v2_cmd_attack, "Attack: tap a target", new View.OnClickListener() {
+            @Override public void onClick(View v) { setTapMode(tapMode == TAP_ATTACK ? TAP_NORMAL : TAP_ATTACK); }
+        });
+        grdCell = gridCell(R.drawable.ic_v2_cmd_guard, "Guard: tap a ship", new View.OnClickListener() {
+            @Override public void onClick(View v) { setTapMode(tapMode == TAP_GUARD ? TAP_NORMAL : TAP_GUARD); }
+        });
+        View[] cells = {
+            gridCell(R.drawable.ic_v2_cmd_harvest, "Harvest", cmdClick(CMD_HARVEST)),
+            atkCell,
+            gridCell(R.drawable.ic_v2_cmd_selectall, "Select all on screen", keyClick('e')),
+            grdCell,
+            gridCell(R.drawable.ic_v2_cmd_retire, "Retire", cmdClick(CMD_RETIRE)),
+            gridCell(R.drawable.ic_v2_cmd_special, "Special operation", keyClick('z')),
+            gridCell(R.drawable.ic_v2_cmd_launch, "Launch", cmdClick(CMD_LAUNCH)),
+            gridCell(R.drawable.ic_v2_cmd_move, "Move", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try { nativeMoveShips(); } catch (Throwable t) { Log.e("GoK", "move", t); }
+                }
+            }),
+            gridCell(R.drawable.ic_v2_cmd_kamikaze, "Kamikaze", keyClick('k')),
+            gridCell(R.drawable.ic_v2_cmd_dock, "Dock", cmdClick(CMD_DOCK)),
+            gridCell(R.drawable.ic_v2_cmd_stop, "Stop: cancel orders", cmdClick(CMD_STOP)),
+            gridCell(R.drawable.ic_v2_cmd_scuttle, "Scuttle (tap twice)", cmdClick(CMD_SCUTTLE)),
+        };
+        for (int i = 0; i < cells.length; i++) {
+            android.widget.GridLayout.LayoutParams lp = new android.widget.GridLayout.LayoutParams();
+            lp.width = dp(42);
+            lp.height = dp(44);
+            lp.leftMargin = (i % 6) > 0 ? dp(2) : 0;
+            lp.topMargin = i >= 6 ? dp(2) : 0;
+            grid.addView(cells[i], lp);
+        }
+        hud.addView(grid, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.RIGHT, dp(12), dp(10)));
+        gameViews.add(grid);
+        styleToggles();
     }
 
     private void styleToggles() {
-        if (atkButton == null) return;
-        if (tapMode == TAP_ATTACK) {
-            atkButton.setBackground(circleBg(C_ENEMY, C_ENEMY, 2));
-            atkButton.setTextColor(C_ENEMY_INK);
-        } else {
-            styleIdleAction(atkButton, true);
-        }
-        if (tapMode == TAP_GUARD) {
-            grdButton.setBackground(circleBg(C_CYAN, C_CYAN, 2));
-            grdButton.setTextColor(C_CYAN_INK);
-        } else {
-            styleIdleAction(grdButton, false);
-        }
-    }
-
-    private void buildCluster() {
-        FrameLayout c = new FrameLayout(this);
-
-        atkButton = actionButton("ATK", "Attack", 124, 14, c, new View.OnClickListener() {
-            @Override public void onClick(View v) { setTapMode(tapMode == TAP_ATTACK ? TAP_NORMAL : TAP_ATTACK); }
-        });
-        grdButton = actionButton("GRD", "Guard", 112, 82, c, new View.OnClickListener() {
-            @Override public void onClick(View v) { setTapMode(tapMode == TAP_GUARD ? TAP_NORMAL : TAP_GUARD); }
-        });
-        TextView frm = actionButton("FRM", "Formation", 60, 150, c, keyClick(SDLK_TAB));
-        TextView dck = actionButton("DCK", "Dock", 0, 108, c, keyClick('d'));
-        final TextView tac = actionButton("TAC", "Tactics", 168, 140, c, null);
-        tac.setOnClickListener(withHaptics(new View.OnClickListener() {
-            @Override public void onClick(View v) { showTactics(tac); }
-        }));
-        styleIdleAction(frm, false);
-        styleIdleAction(dck, false);
-        styleIdleAction(tac, false);
-        styleToggles();
-
-        /* MOVE: the primary action. */
-        LinearLayout move = new LinearLayout(this);
-        move.setOrientation(LinearLayout.VERTICAL);
-        move.setGravity(Gravity.CENTER);
-        move.setBackground(circleBg(C_AMBER, C_AMBER, 2));
-        move.addView(icon(R.drawable.ic_hud_move, C_AMBER_INK, 26));
-        TextView ml = label("MOVE", 13, C_AMBER_INK, true);
-        LinearLayout.LayoutParams mll = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mll.topMargin = dp(2);
-        move.addView(ml, mll);
-        move.setClickable(true);
-        move.setContentDescription("Move");
-        move.setOnClickListener(withHaptics(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try { nativeMoveShips(); } catch (Throwable t) { Log.e("GoK", "move", t); }
-            }
-        }));
-        c.addView(move, at(dp(88), dp(88), Gravity.BOTTOM | Gravity.RIGHT, dp(8), dp(8)));
-
-        cluster = c;
-        hud.addView(c, at(dp(224), dp(224), Gravity.BOTTOM | Gravity.RIGHT, dp(20), dp(16)));
-    }
-
-    private void showTactics(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
-        menu.getMenu().add(0, SDLK_F2, 0, "Evasive");
-        menu.getMenu().add(0, SDLK_F3, 1, "Neutral");
-        menu.getMenu().add(0, SDLK_F4, 2, "Aggressive");
-        menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
-            @Override public boolean onMenuItemClick(android.view.MenuItem item) {
-                tapKey(item.getItemId());
-                return true;
-            }
-        });
-        menu.setOnDismissListener(new PopupMenu.OnDismissListener() {
-            @Override public void onDismiss(PopupMenu m) { applyImmersiveFlags(); }
-        });
-        menu.show();
+        if (atkCell == null) return;
+        atkCell.setBackground(tapMode == TAP_ATTACK
+            ? panelBg(0x40E5533D, C_RED, 8) : panelBg(C_CELL, C_CELL_EDGE, 8));
+        grdCell.setBackground(tapMode == TAP_GUARD
+            ? panelBg(0x403C9EE8, 0xFF5FB0F0, 8) : panelBg(C_CELL, C_CELL_EDGE, 8));
     }
 
     private void buildHint() {
-        TextView t = label("Tap ship: select  ·  Drag: box select  ·  Hold: orders  ·  2 fingers: orbit / zoom",
-            11, C_MUTED, false);
+        TextView t = label("Tap: select  ·  Drag: box select  ·  Hold: orders  ·  2 fingers: orbit / zoom  ·  3 fingers: pan",
+            12, C_TEXT, false);
         t.setPadding(dp(12), dp(6), dp(12), dp(6));
-        t.setBackground(panelBg(0xB30E131C, 0xFF222C3A, 999, false));
+        t.setBackground(panelBg(0xE6061016, C_FRAME, 8));
         hintPill = t;
         hud.addView(t, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, dp(16)));
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(56)));
         t.setVisibility(View.GONE);
+    }
+
+    private final Runnable hideHint = new Runnable() {
+        @Override public void run() { if (hintPill != null) hintPill.setVisibility(View.GONE); }
+    };
+
+    private void showHint() {
+        hintPill.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideHint);
+        ui.postDelayed(hideHint, 8000);
     }
 
     private void buildMoveMode() {
@@ -641,53 +775,63 @@ public class HomeworldActivity extends SDLActivity {
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.HORIZONTAL);
         banner.setGravity(Gravity.CENTER_VERTICAL);
-        banner.setPadding(dp(16), dp(10), dp(16), dp(10));
-        banner.setBackground(panelBg(0xE60E131C, 0xFF5B4220, 14, false));
-        TextView title = label("MOVE", 14, C_AMBER, true);
-        title.setLetterSpacing(0.06f);
-        banner.addView(title);
-        TextView sub = label("Drag on the plane to aim  ·  slider sets altitude", 12, 0xFFC3CDDA, false);
+        banner.setPadding(dp(14), 0, dp(14), 0);
+        banner.setBackground(panelBg(0xDB061016, C_FRAME, 10));
+        ImageView mi = new ImageView(this);
+        mi.setImageResource(R.drawable.ic_v2_cmd_move);
+        banner.addView(mi, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView title = label("MOVE", 15, C_BRIGHT, true);
+        title.setLetterSpacing(0.12f);
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tl.leftMargin = dp(10);
+        banner.addView(title, tl);
+        TextView sub = label("Drag on the disc to aim  ·  slider sets altitude", 14, C_MUTED, false);
         LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sl.leftMargin = dp(12);
         banner.addView(sub, sl);
         moveBanner = banner;
-        hud.addView(banner, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(14)));
+        hud.addView(banner, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(12)));
 
         /* Altitude slider on the right edge */
         LinearLayout alt = new LinearLayout(this);
         alt.setOrientation(LinearLayout.VERTICAL);
         alt.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView al = label("ALT", 10, C_MUTED, false);
-        al.setLetterSpacing(0.08f);
+        TextView al = label("ALT", 12, C_MUTED, true);
+        al.setLetterSpacing(0.12f);
         alt.addView(al);
         altitudeSlider = new AltitudeSlider(this);
         altitudeSlider.setContentDescription("Altitude");
         LinearLayout.LayoutParams asl = new LinearLayout.LayoutParams(dp(56), 0, 1f);
-        asl.topMargin = dp(8);
+        asl.topMargin = dp(6);
         alt.addView(altitudeSlider, asl);
         altitudePanel = alt;
         FrameLayout.LayoutParams apl = new FrameLayout.LayoutParams(dp(56),
             ViewGroup.LayoutParams.MATCH_PARENT, Gravity.RIGHT);
-        apl.rightMargin = dp(24);
+        apl.rightMargin = dp(16);
         apl.topMargin = dp(70);
-        apl.bottomMargin = dp(96);
+        apl.bottomMargin = dp(76);
         hud.addView(alt, apl);
 
         /* Cancel (bottom-left) */
         LinearLayout cancel = new LinearLayout(this);
         cancel.setOrientation(LinearLayout.HORIZONTAL);
         cancel.setGravity(Gravity.CENTER_VERTICAL);
-        cancel.setPadding(dp(20), 0, dp(20), 0);
-        cancel.setBackground(panelBg(0xE60E131C, C_BORDER, 14, false));
-        cancel.addView(icon(R.drawable.ic_hud_close, C_TEXT, 18));
-        TextView cl = label("Cancel", 14, C_TEXT, true);
+        cancel.setPadding(dp(18), 0, dp(18), 0);
+        cancel.setBackground(panelBg(0xDB061016, C_FRAME, 10));
+        ImageView ci = new ImageView(this);
+        ci.setImageResource(R.drawable.ic_v2_cancel);
+        cancel.addView(ci, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView cl = label("CANCEL", 15, C_TEXT, true);
+        cl.setLetterSpacing(0.1f);
         LinearLayout.LayoutParams cll = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cll.leftMargin = dp(8);
         cancel.addView(cl, cll);
         cancel.setClickable(true);
+        cancel.setContentDescription("Cancel move");
         cancel.setOnClickListener(withHaptics(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try { nativeMoveCancel(); } catch (Throwable t) { Log.e("GoK", "cancel", t); }
@@ -695,21 +839,26 @@ public class HomeworldActivity extends SDLActivity {
         }));
         moveCancel = cancel;
         hud.addView(cancel, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52),
-            Gravity.BOTTOM | Gravity.LEFT, dp(20), dp(16)));
+            Gravity.BOTTOM | Gravity.LEFT, dp(12), dp(10)));
 
         /* Confirm (bottom-right) */
         LinearLayout confirm = new LinearLayout(this);
         confirm.setOrientation(LinearLayout.HORIZONTAL);
         confirm.setGravity(Gravity.CENTER_VERTICAL);
-        confirm.setPadding(dp(24), 0, dp(24), 0);
-        confirm.setBackground(panelBg(C_AMBER, C_AMBER, 14, false));
-        confirm.addView(icon(R.drawable.ic_hud_check, C_AMBER_INK, 18));
-        TextView ok = label("Confirm move", 15, C_AMBER_INK, true);
-        LinearLayout.LayoutParams okl = new LinearLayout.LayoutParams(
+        confirm.setPadding(dp(22), 0, dp(22), 0);
+        confirm.setBackground(panelBg(C_GREEN, C_GREEN, 10));
+        ImageView ok = new ImageView(this);
+        ok.setImageResource(R.drawable.ic_hud_check);
+        ok.setImageTintList(ColorStateList.valueOf(C_GREEN_INK));
+        confirm.addView(ok, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView okl = label("CONFIRM", 15, C_GREEN_INK, true);
+        okl.setLetterSpacing(0.1f);
+        LinearLayout.LayoutParams okp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        okl.leftMargin = dp(8);
-        confirm.addView(ok, okl);
+        okp.leftMargin = dp(8);
+        confirm.addView(okl, okp);
         confirm.setClickable(true);
+        confirm.setContentDescription("Confirm move");
         confirm.setOnClickListener(withHaptics(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try { nativeMoveConfirm(); } catch (Throwable t) { Log.e("GoK", "confirm", t); }
@@ -717,7 +866,7 @@ public class HomeworldActivity extends SDLActivity {
         }));
         moveConfirm = confirm;
         hud.addView(confirm, at(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52),
-            Gravity.BOTTOM | Gravity.RIGHT, dp(20), dp(16)));
+            Gravity.BOTTOM | Gravity.RIGHT, dp(12), dp(10)));
     }
 
     /* ------------------------------------------------------------------ */
@@ -731,9 +880,9 @@ public class HomeworldActivity extends SDLActivity {
         if (s == null || s.equals(lastHud)) return;
         lastHud = s;
 
-        /* inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|summary */
-        String[] f = s.split("\\|", 8);
-        if (f.length < 7) return;
+        /* inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|tactics|formation|summary */
+        String[] f = s.split("\\|", 10);
+        if (f.length < 9) return;
         boolean wasMenu = inMenu, wasMove = moveMode;
         inMenu   = !"0".equals(f[0]);
         paused   = "1".equals(f[1]);
@@ -742,33 +891,39 @@ public class HomeworldActivity extends SDLActivity {
         int health = parse(f[4]);
         int ru     = parse(f[5]);
         int groups = parse(f[6]);
-        String summary = f.length > 7 ? f[7] : "";
+        int tac    = parse(f[7]);
+        int form   = parse(f[8]);
+        String summary = f.length > 9 ? f[9] : "";
 
         if (inMenu && !wasMenu) releaseHeldKeys();
         if (moveMode && !wasMove) altitudeSlider.reset();
         if (!inMenu && wasMenu && !hintShown) {
             hintShown = true;
-            hintPill.setVisibility(View.VISIBLE);
-            ui.postDelayed(new Runnable() { @Override public void run() {
-                hintPill.setVisibility(View.GONE);
-            } }, 10000);
+            showHint();
         }
 
-        selCount.setText(numSel + " selected");
-        selSummary.setText(summary);
+        setChips(summary);
         ViewGroup.LayoutParams hl = healthFill.getLayoutParams();
-        hl.width = dp(60) * Math.max(0, Math.min(100, health)) / 100;
+        int barW = Math.max(0, chips.getWidth());
+        hl.width = barW * Math.max(0, Math.min(100, health)) / 100;
         healthFill.setLayoutParams(hl);
-        int hc = health < 35 ? C_ENEMY : C_CYAN;
-        healthFill.setBackground(panelBg(hc, hc, 2, false));
-        ruText.setText(String.format(java.util.Locale.US, "%,d", ru));
+        int hc = health < 35 ? C_RED : C_GREEN;
+        healthFill.setBackground(panelBg(hc, 0, 2));
+        ruText.setText(String.format(java.util.Locale.US, "%d", ru));
         pauseIcon.setImageResource(paused ? R.drawable.ic_hud_play : R.drawable.ic_hud_pause);
         ((View) pauseIcon.getParent()).setContentDescription(paused ? "Resume" : "Pause");
         if (groups != groupMask) {
             groupMask = groups;
             styleGroups();
         }
-        topLeft.setVisibility(numSel > 0 ? View.VISIBLE : View.INVISIBLE);
+        if (numSel > 0) {
+            if (tac != tactics) { tactics = tac; styleTactics(); }
+            if (form != formation) { formation = form; styleFormations(); }
+        } else {
+            if (tactics != -1) { tactics = -1; styleTactics(); }
+            if (formation != -1) { formation = -1; styleFormations(); }
+        }
+        chipRow.setTag(numSel > 0 ? Boolean.TRUE : Boolean.FALSE);
         applyVisibility();
     }
 
@@ -785,14 +940,52 @@ public class HomeworldActivity extends SDLActivity {
         hud.setVisibility(View.VISIBLE);
         int game = moveMode ? View.GONE : View.VISIBLE;
         int move = moveMode ? View.VISIBLE : View.GONE;
-        cluster.setVisibility(game);
-        groupRail.setVisibility(game);
-        ((View) topLeft.getParent()).setVisibility(game);
+        for (View v : gameViews) v.setVisibility(game);
+        if (!moveMode && !Boolean.TRUE.equals(chipRow.getTag())) chipRow.setVisibility(View.INVISIBLE);
         if (moveMode) hintPill.setVisibility(View.GONE);
         moveBanner.setVisibility(move);
         altitudePanel.setVisibility(move);
         moveCancel.setVisibility(move);
         moveConfirm.setVisibility(move);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  Camera disc (decorative target; tap focuses the selection)         */
+    /* ------------------------------------------------------------------ */
+
+    private final class CameraDisc extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF r = new android.graphics.RectF();
+
+        private android.graphics.DashPathEffect dash;
+
+        CameraDisc(Context c) {
+            super(c);
+            dash = new android.graphics.DashPathEffect(new float[] { dp(10), dp(5) }, 0);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight(), cx = w / 2f, cy = h / 2f;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2));
+            paint.setColor(0x995FD3DE);
+            paint.setPathEffect(dash);
+            r.set(cx - w * 0.47f, cy - h * 0.43f, cx + w * 0.47f, cy + h * 0.43f);
+            canvas.drawOval(r, paint);
+            paint.setPathEffect(null);
+            paint.setStrokeWidth(Math.max(1, dp(1)));
+            paint.setColor(0x595FD3DE);
+            r.set(cx - w * 0.36f, cy - h * 0.32f, cx + w * 0.36f, cy + h * 0.32f);
+            canvas.drawOval(r, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x8CB9C6CB);
+            r.set(cx - w * 0.22f, cy - h * 0.2f, cx + w * 0.22f, cy + h * 0.2f);
+            canvas.drawOval(r, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(0x99E6F2F4);
+            canvas.drawLine(cx - w * 0.15f, cy, cx + w * 0.15f, cy, paint);
+            canvas.drawLine(cx, cy - h * 0.17f, cx, cy + h * 0.17f, paint);
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -806,7 +999,7 @@ public class HomeworldActivity extends SDLActivity {
 
         AltitudeSlider(Context c) {
             super(c);
-            setBackground(panelBg(0xDB0E131C, C_BORDER, 28, false));
+            setBackground(panelBg(0xDB061016, C_FRAME, 10));
         }
 
         void reset() {
@@ -823,7 +1016,7 @@ public class HomeworldActivity extends SDLActivity {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeWidth(dp(4));
-            paint.setColor(C_BORDER);
+            paint.setColor(C_FRAME);
             canvas.drawLine(cx, top, cx, bottom, paint);
             paint.setColor(C_CYAN);
             canvas.drawLine(cx, mid, cx, y, paint);
@@ -831,7 +1024,7 @@ public class HomeworldActivity extends SDLActivity {
             paint.setColor(C_MUTED);
             canvas.drawLine(cx - dp(8), mid, cx + dp(8), mid, paint);
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xFF070A10);
+            paint.setColor(C_INK);
             canvas.drawCircle(cx, y, dp(10), paint);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(2.5f));

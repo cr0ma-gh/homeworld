@@ -33,6 +33,7 @@
 
 #include "Camera.h"
 #include "FEFlow.h"
+#include "Formation.h"
 #include "Globals.h"
 #include "InfoOverlay.h"
 #include "Key.h"
@@ -74,6 +75,17 @@ extern real32 pieMaxMoveVertical;                               /* PiePlate.c */
 #define GOK_UEV_ALTITUDE      0x474F4B05
 #define GOK_UEV_LONG_PRESS    0x474F4B06
 #define GOK_UEV_SELECT_TYPE   0x474F4B07
+#define GOK_UEV_COMMAND       0x474F4B08
+
+/* HUD command-grid / formation-bar orders (nativeCommand ids). Formations
+   0..6 match DELTA_FORMATION..CUSTOM_FORMATION. */
+#define GOK_CMD_FORMATION_LAST 6
+#define GOK_CMD_HARVEST       10
+#define GOK_CMD_RETIRE        11
+#define GOK_CMD_SCUTTLE       12
+#define GOK_CMD_DOCK          13
+#define GOK_CMD_STOP          14
+#define GOK_CMD_LAUNCH        15
 
 /*-----------------------------------------------------------------------------
     Touch state (game thread only, except gokTapMode which the UI thread sets)
@@ -545,7 +557,7 @@ void gokTouchEvent(const SDL_Event *ev)
     Format: inMenu|paused|moveMode|numSelected|healthPct|RU|groupMask|summary
 -----------------------------------------------------------------------------*/
 static SDL_mutex *gokHudLock = NULL;
-static char       gokHudText[512] = "1|0|0|0|0|0|0|";
+static char       gokHudText[512] = "1|0|0|0|0|0|0|-1|-1|";
 static int        gokHudFrame = 0;
 
 /* Game strings are Latin-1 (accented French/German/Italian names); JNI's
@@ -576,6 +588,7 @@ static void gokHudBuild(void)
     char summary[256] = "";
     int inMenu = GOK_IN_GAMEPLAY() ? 0 : 1;
     int numSel = 0, healthPct = 0, ru = 0, groups = 0, i;
+    int tactics = -1, formation = -1;
 
     if (!inMenu)
     {
@@ -631,16 +644,23 @@ static void gokHudBuild(void)
         }
 
         if (universe.curPlayerPtr != NULL) ru = universe.curPlayerPtr->resourceUnits;
-        for (i = 0; i < 9; i++)
-        {                                             /* groups 1..9 -> bits 0..8 */
+        if (selSelected.numShips > 0 && selSelected.ShipPtr[0] != NULL)
+        {
+            Ship *first = selSelected.ShipPtr[0];
+            tactics = (int)first->tacticstype;
+            if (first->formationcommand != NULL)
+                formation = (int)first->formationcommand->formation.formationtype;
+        }
+        for (i = 0; i < 10; i++)
+        {                                             /* groups 1..9,0 -> bits 0..9 */
             if (selHotKeyGroup[(i + 1) % 10].numShips > 0) groups |= 1 << i;
         }
     }
 
-    snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%s",
+    snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%s",
              inMenu, universePause ? 1 : 0,
              (!inMenu && piePointSpecMode != PSM_Idle) ? 1 : 0,
-             numSel, healthPct, ru, groups, summary);
+             numSel, healthPct, ru, groups, tactics, formation, summary);
 
     if (gokHudLock == NULL) gokHudLock = SDL_CreateMutex();
     if (gokHudLock != NULL && SDL_LockMutex(gokHudLock) == 0)
@@ -749,6 +769,28 @@ bool32 gokHandleUserEvent(const SDL_UserEvent *ue)
                 pieHeightPoint.z = piePlanePoint.z + alt;
             }
             return TRUE;
+        case GOK_UEV_COMMAND:
+            if (!GOK_IN_GAMEPLAY() || piePointSpecMode != PSM_Idle) return TRUE;
+            mrHoldLeft  = mrNULL;
+            mrHoldRight = mrNULL;
+            switch ((int)(intptr_t)ue->data1)
+            {
+                case DELTA_FORMATION:   mrDeltaFormation(NULL, NULL);  break;
+                case BROAD_FORMATION:   mrBroadFormation(NULL, NULL);  break;
+                case DELTA3D_FORMATION: mrXFormation(NULL, NULL);      break;
+                case CLAW_FORMATION:    mrClawFormation(NULL, NULL);   break;
+                case WALL_FORMATION:    mrWallFormation(NULL, NULL);   break;
+                case SPHERE_FORMATION:  mrSphereFormation(NULL, NULL); break;
+                case CUSTOM_FORMATION:  mrCustomFormation(NULL, NULL); break;
+                case GOK_CMD_HARVEST:   mrHarvestResources(NULL, NULL); break;
+                case GOK_CMD_RETIRE:    mrRetire(NULL, NULL);          break;
+                case GOK_CMD_SCUTTLE:   mrScuttle(NULL, NULL);         break;
+                case GOK_CMD_DOCK:      mrDockingOrders(NULL, NULL);   break;
+                case GOK_CMD_STOP:      mrCancel(NULL, NULL);          break;
+                case GOK_CMD_LAUNCH:    mrLaunch(NULL, NULL);          break;
+                default: break;
+            }
+            return TRUE;
         default:
             return FALSE;
     }
@@ -821,6 +863,16 @@ Java_org_homeworld_gok_HomeworldActivity_nativeSetMoveAltitude(
     gokPushUserEvent(GOK_UEV_ALTITUDE, (intptr_t)(frac * 1000.0f));
 }
 
+/* HUD order, see GOK_CMD_*; runs on the game thread */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeCommand(
+    JNIEnv *env, jobject obj, jint cmd)
+{
+    (void)env; (void)obj;
+    if ((cmd >= 0 && cmd <= GOK_CMD_FORMATION_LAST) || (cmd >= GOK_CMD_HARVEST && cmd <= GOK_CMD_LAUNCH))
+        gokPushUserEvent(GOK_UEV_COMMAND, (intptr_t)cmd);
+}
+
 /* 0 = normal, 1 = attack (ATK armed), 2 = guard (GRD armed) */
 JNIEXPORT void JNICALL
 Java_org_homeworld_gok_HomeworldActivity_nativeSetTapMode(
@@ -849,7 +901,7 @@ Java_org_homeworld_gok_HomeworldActivity_nativeGetHudState(JNIEnv *env, jobject 
     }
     else
     {
-        strcpy(copy, "1|0|0|0|0|0|0|");
+        strcpy(copy, "1|0|0|0|0|0|0|-1|-1|");
     }
     copy[sizeof(copy) - 1] = '\0';
     return (*env)->NewStringUTF(env, copy);
