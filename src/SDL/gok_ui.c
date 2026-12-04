@@ -506,3 +506,107 @@ Java_org_homeworld_gok_HomeworldActivity_nativeUiState(JNIEnv *env, jobject obj)
 }
 
 #endif /* __ANDROID__ */
+
+/* ------------------------------------------------------------------------ */
+/*  Front-end backdrop: the game's own mission-1 background (BTG) behind    */
+/*  the native menus, slowly panning. Loaded from the installed data.       */
+/* ------------------------------------------------------------------------ */
+#include <math.h>
+#include "BTG.h"
+#include "Camera.h"
+#include "File.h"
+#include "Memory.h"
+#include "rglu.h"
+#include "main.h"
+
+static int gokFeBgLoaded = 0;
+static bool32 gokFeBgWasGame = FALSE;
+
+static void gokFeBackdropLoad(void)
+{
+    static const char *mission = "SinglePlayer/Mission01/Mission01.mission";
+    char name[64] = "default";
+    char full[160];
+    float theta = 0.0f, phi = 0.0f;
+    char *data = NULL;
+    sdword len = 0;
+
+    if (fileExists((char *)mission, 0))
+    {
+        len = fileLoadAlloc((char *)mission, (void **)&data, 0);
+    }
+    if (data != NULL && len > 0)
+    {
+        char *text = memAlloc(len + 1, "gokFeBg", 0);
+        char *line;
+        memcpy(text, data, len);
+        text[len] = 0;
+        memFree(data);
+        for (line = text; line != NULL && *line; )
+        {
+            char *next = strpbrk(line, "\r\n");
+            if (next) *next++ = 0;
+            while (*line == ' ' || *line == '\t') line++;
+            if (strncasecmp(line, "Background", 10) == 0)
+            {
+                char *c;
+                for (c = line + 10; *c; c++) if (*c == ',') *c = ' ';
+                sscanf(line + 10, "%63s %f %f", name, &theta, &phi);
+                break;
+            }
+            while (next && (*next == '\r' || *next == '\n')) next++;
+            line = next;
+        }
+        memFree(text);
+    }
+    btgSetTheta(theta);
+    btgSetPhi(phi);
+    snprintf(full, sizeof(full), "SinglePlayer/Mission01/%s%s", name, strchr(name, '.') ? "" : ".btg");
+    if (!fileExists(full, 0))
+    {
+        snprintf(full, sizeof(full), "BTG/%s%s", name, strchr(name, '.') ? "" : ".btg");
+    }
+    if (!fileExists(full, 0))
+    {
+        strcpy(full, "BTG/default.btg");
+    }
+    btgLoad(full);
+}
+
+/* Called before the (hidden) engine menus are drawn: returns TRUE when the
+   native menus are up and the engine's own menu drawing should be masked. */
+bool32 gokFeBackdropRender(void)
+{
+    float t, a, w, h;
+    if (gameIsRunning)
+    {
+        gokFeBgWasGame = TRUE;
+        return FALSE;
+    }
+    if (!gokUiFeNative) return FALSE;
+    if (!gokFeBgLoaded || gokFeBgWasGame)        /* a mission leaves its own background loaded */
+    {
+        gokFeBackdropLoad();
+        gokFeBgLoaded = 1;
+        gokFeBgWasGame = FALSE;
+    }
+    w = (float)MAIN_WindowWidth;
+    h = (float)MAIN_WindowHeight;
+    t = (float)SDL_GetTicks() / 1000.0f;
+    a = t * 0.012f;                              /* ~9 minutes a turn */
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    rgluPerspective(btgFieldOfView, w / (h > 0 ? h : 1), 100.0f, CAMERA_CLIP_FAR + 1000.0f);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    rgluLookAt(0.0f, 0.0f, 0.0f, (float)cos(a), (float)sin(a), -0.08f, 0.0f, 0.0f, 1.0f);
+    btgRender();
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    return TRUE;
+}

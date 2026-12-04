@@ -538,7 +538,7 @@ final class FeNative extends FrameLayout {
         for (El e : els) {
             if (e.used || cpHidden(e)) continue;
             if (e.k == 'b' || e.k == 't') nButtons++;
-            else if (e.k == 'u' ? e.minus != null : (e.k != 's' && e.k != 'p' && e.k != 'v')) { onlyButtons = false; break; }
+            else if (e.k == 'u' ? (e.minus != null || e.name.equals("CP_HueSaturation")) : (e.k != 's' && e.k != 'p' && e.k != 'v')) { onlyButtons = false; break; }
         }
         if (onlyButtons && nButtons > 0) {
             List<El> btns = new ArrayList<El>(), other = new ArrayList<El>();
@@ -602,15 +602,16 @@ final class FeNative extends FrameLayout {
             cards.add(c);
         }
         ScrollView scroll = scroller();
-        float winW = Math.min(widthDp() - 24, 1100);
+        float winW = Math.min(widthDp() - 24, Math.max(460, Math.min(widthDp() * 0.6f, 900)));
         scroll.addView(columns(cards, winW), new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         win.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         if (!footer.isEmpty()) win.addView(footerBar(footer));
 
         FrameLayout holder = new FrameLayout(getContext());
-        int pad = dp(widthDp() > 700 ? 18 : 8);
+        int pad = dp(widthDp() > 700 ? 14 : 8);
         holder.setPadding(pad, pad, pad, pad);
-        FrameLayout.LayoutParams wl = new FrameLayout.LayoutParams(dp(winW), LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        FrameLayout.LayoutParams wl = new FrameLayout.LayoutParams(dp(winW), LayoutParams.MATCH_PARENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        wl.rightMargin = dp(widthDp() * 0.03f);
         holder.addView(win, wl);
         return holder;
     }
@@ -1664,39 +1665,21 @@ final class FeNative extends FrameLayout {
     }
 
     /* ------------------------------------------------------------------ */
-    /*  Backdrop: stars, nebula and a turning desert planet               */
+    /*  Backdrop                                                          */
     /* ------------------------------------------------------------------ */
 
     /**
-     * The planet is shaded on the CPU: a procedural desert map (equirectangular,
-     * wrapping in longitude) is looked up through a precomputed sphere
-     * projection, so each frame is only a table walk over a ~280 px square,
-     * scaled up with filtering. Lit from the right, so the left limb fades
-     * into the night side, with a thin blue atmosphere rim and a halo.
+     * See-through: behind it the engine draws the game's own mission-1
+     * background (gok_ui.c gokFeBackdropRender) while the old menu screens
+     * are masked. Only the title, the version and a shade behind the
+     * windows are drawn here.
      */
     private final class Backdrop extends View {
-        private static final int TEX_W = 512, TEX_H = 256, SPH = 280;
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private int[] tex;
-        private int[] sphLat, sphLon, sphShade;   /* per sphere pixel; lat < 0 = outside */
-        private int[] frame;
-        private Bitmap planet, sky;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean logo;
         private String version = "";
-        private final RectF dst = new RectF();
-        private long start = SystemClock.uptimeMillis();
-        private Thread builder;
-        private volatile boolean ready;
 
-        Backdrop(Context c) {
-            super(c);
-            setLayerType(LAYER_TYPE_HARDWARE, null);
-            builder = new Thread(new Runnable() {
-                @Override public void run() { buildPlanet(); ready = true; postInvalidate(); }
-            }, "kharak");
-            builder.setPriority(Thread.MIN_PRIORITY);
-            builder.start();
-        }
+        Backdrop(Context c) { super(c); }
 
         void showLogo(boolean v) { if (v != logo) { logo = v; invalidate(); } }
 
@@ -1705,176 +1688,12 @@ final class FeNative extends FrameLayout {
             if (!v.equals(version)) { version = v; invalidate(); }
         }
 
-        /* --- planet texture ------------------------------------------------ */
-
-        private float[] lattice;
-        private static final int LN = 64;
-
-        private float lat(int x, int y) {
-            x = ((x % LN) + LN) % LN;
-            y = Math.max(0, Math.min(LN - 1, y));
-            return lattice[y * LN + x];
-        }
-
-        /** Value noise, periodic in x with period LN / f. */
-        private float noise(float x, float y) {
-            int xi = (int) Math.floor(x), yi = (int) Math.floor(y);
-            float fx = x - xi, fy = y - yi;
-            fx = fx * fx * (3 - 2 * fx);
-            fy = fy * fy * (3 - 2 * fy);
-            float a = lat(xi, yi), b = lat(xi + 1, yi), c = lat(xi, yi + 1), d = lat(xi + 1, yi + 1);
-            return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
-        }
-
-        private float fbm(float u, float v, int oct) {
-            float sum = 0, amp = 0.5f, f = 4;
-            for (int o = 0; o < oct; o++) {
-                /* u in [0,1) wraps: the lattice period is LN, so scale by f <= LN */
-                sum += amp * noise(u * f, v * f * 0.5f + o * 7.3f);
-                f *= 2;
-                amp *= 0.5f;
-            }
-            return sum;
-        }
-
-        private void buildPlanet() {
-            Random r = new Random(1977);
-            lattice = new float[LN * LN];
-            for (int i = 0; i < lattice.length; i++) lattice[i] = r.nextFloat();
-            int[] ramp = { 0xFF3A2414, 0xFF6B4226, 0xFF9C6B3C, 0xFFC4935A, 0xFFDDB57E, 0xFFEFD3A3 };
-            tex = new int[TEX_W * TEX_H];
-            for (int y = 0; y < TEX_H; y++) {
-                float v = (float) y / TEX_H;
-                float polar = Math.abs(v - 0.5f) * 2f;
-                for (int x = 0; x < TEX_W; x++) {
-                    float u = (float) x / TEX_W;
-                    float h = fbm(u, v, 5);
-                    float ridge = 1f - Math.abs(fbm(u + 0.37f, v + 0.21f, 4) * 2f - 1f);
-                    float dunes = 0.5f + 0.5f * (float) Math.sin((u * 140 + h * 9) + v * 30);
-                    float t = h * 0.7f + ridge * 0.25f + dunes * 0.06f - 0.12f;
-                    t += polar * polar * 0.18f;                 /* paler, dustier poles */
-                    t = Math.max(0, Math.min(0.999f, t));
-                    float k = t * (ramp.length - 1);
-                    int i0 = (int) k;
-                    tex[y * TEX_W + x] = mix(ramp[i0], ramp[Math.min(ramp.length - 1, i0 + 1)], k - i0);
-                }
-            }
-            /* sphere projection, lit from the right and slightly in front */
-            float lx = 0.78f, ly = -0.28f, lz = 0.56f;
-            float ll = (float) Math.sqrt(lx * lx + ly * ly + lz * lz);
-            lx /= ll; ly /= ll; lz /= ll;
-            float tilt = 0.32f, ct = (float) Math.cos(tilt), st = (float) Math.sin(tilt);
-            sphLat = new int[SPH * SPH];
-            sphLon = new int[SPH * SPH];
-            sphShade = new int[SPH * SPH];
-            float rad = SPH / 2f - 1;
-            for (int y = 0; y < SPH; y++) {
-                for (int x = 0; x < SPH; x++) {
-                    int i = y * SPH + x;
-                    float nx = (x + 0.5f - SPH / 2f) / rad, ny = (y + 0.5f - SPH / 2f) / rad;
-                    float d2 = nx * nx + ny * ny;
-                    if (d2 > 1f) { sphLat[i] = -1; continue; }
-                    float nz = (float) Math.sqrt(1f - d2);
-                    /* axial tilt: rotate about the view axis */
-                    float tx = nx * ct - ny * st, ty = nx * st + ny * ct;
-                    float latA = (float) Math.asin(Math.max(-1f, Math.min(1f, ty)));
-                    float lonA = (float) Math.atan2(tx, nz);
-                    sphLat[i] = Math.max(0, Math.min(TEX_H - 1, (int) ((latA / Math.PI + 0.5f) * TEX_H)));
-                    sphLon[i] = (int) ((lonA / (2 * Math.PI) + 0.5f) * TEX_W * 16);   /* 1/16 texel */
-                    float diff = nx * lx + ny * ly + nz * lz;
-                    float light = Math.max(0f, diff);
-                    light = (float) Math.pow(light, 0.75f) * 1.15f + 0.05f;
-                    float limb = 0.75f + 0.25f * nz;                    /* limb darkening */
-                    float edge = (float) Math.pow(1f - nz, 3f);         /* atmosphere scatter */
-                    float rim = edge * Math.max(0f, diff + 0.25f) * 1.4f;
-                    sphShade[i] = (Math.min(255, (int) (light * limb * 255)) << 8) | Math.min(255, (int) (rim * 255));
-                }
-            }
-            frame = new int[SPH * SPH];
-            planet = Bitmap.createBitmap(SPH, SPH, Bitmap.Config.ARGB_8888);
-        }
-
-        private int mix(int a, int b, float t) {
-            int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
-            int br = (b >> 16) & 255, bgc = (b >> 8) & 255, bb = b & 255;
-            return 0xFF000000 | ((int) (ar + (br - ar) * t) << 16) | ((int) (ag + (bgc - ag) * t) << 8) | (int) (ab + (bb - ab) * t);
-        }
-
-        private void shadePlanet(float turn) {
-            int off = (int) (turn * TEX_W * 16);
-            int wrap = TEX_W * 16;
-            for (int i = 0; i < frame.length; i++) {
-                int la = sphLat[i];
-                if (la < 0) { frame[i] = 0; continue; }
-                int lo = ((sphLon[i] + off) % wrap + wrap) % wrap >> 4;
-                int c = tex[la * TEX_W + lo];
-                int s = sphShade[i];
-                int light = s >> 8, rim = s & 255;
-                int rr = (((c >> 16) & 255) * light >> 8) + (rim * 70 >> 8);
-                int gg = (((c >> 8) & 255) * light >> 8) + (rim * 140 >> 8);
-                int bb = ((c & 255) * light >> 8) + (rim * 230 >> 8);
-                frame[i] = 0xFF000000 | (Math.min(255, rr) << 16) | (Math.min(255, gg) << 8) | Math.min(255, bb);
-            }
-            planet.setPixels(frame, 0, SPH, 0, 0, SPH, SPH);
-        }
-
-        /* --- sky ----------------------------------------------------------- */
-
-        @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
-            if (w <= 0 || h <= 0) return;
-            int sw = Math.max(1, w / 2), sh = Math.max(1, h / 2);
-            sky = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
-            Canvas c = new Canvas(sky);
-            c.drawColor(0xFF020407);
-            Paint q = new Paint(Paint.ANTI_ALIAS_FLAG);
-            Random r = new Random(42);
-            /* nebula: a few soft clouds, cold blue and a faint warm one */
-            int[] cols = { 0x3A1E4E7A, 0x2A2A6A8A, 0x22704A30, 0x281A3050 };
-            for (int i = 0; i < 9; i++) {
-                float cx = sw * (0.35f + r.nextFloat() * 0.65f), cy = sh * r.nextFloat();
-                float rad = Math.max(sw, sh) * (0.18f + r.nextFloat() * 0.3f);
-                int col = cols[i % cols.length];
-                q.setShader(new RadialGradient(cx, cy, rad, col, col & 0x00FFFFFF, Shader.TileMode.CLAMP));
-                c.drawCircle(cx, cy, rad, q);
-            }
-            q.setShader(null);
-            for (int i = 0; i < sw * sh / 900; i++) {
-                float x = r.nextFloat() * sw, y = r.nextFloat() * sh;
-                float b = r.nextFloat();
-                int a = (int) (60 + 195 * b * b);
-                q.setColor(Color.argb(a, 200 + r.nextInt(55), 210 + r.nextInt(45), 255));
-                c.drawCircle(x, y, b > 0.96f ? 1.1f : 0.55f, q);
-            }
-        }
-
-        /* --- frame --------------------------------------------------------- */
-
         @Override protected void onDraw(Canvas c) {
             float w = getWidth(), h = getHeight();
-            if (sky != null) {
-                dst.set(0, 0, w, h);
-                c.drawBitmap(sky, null, dst, p);
-            } else c.drawColor(0xFF020407);
-
-            float R = Math.min(h * 0.40f, w * 0.30f);
-            float cx = logo ? w * 0.28f : w * 0.5f, cy = h * 0.56f;
-            if (!logo) R = Math.min(h * 0.46f, w * 0.36f);
-
-            /* halo */
-            p.setShader(new RadialGradient(cx, cy, R * 1.25f,
-                new int[] { 0x00000000, 0x00000000, 0x553C8CC8, 0x00285A8C },
-                new float[] { 0f, 0.78f, 0.81f, 1f }, Shader.TileMode.CLAMP));
-            c.drawCircle(cx, cy, R * 1.25f, p);
+            /* darken the right side, where the windows sit */
+            p.setShader(new LinearGradient(w * 0.45f, 0, w, 0, 0x00000000, 0x8C000000, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
             p.setShader(null);
-
-            if (ready) {
-                float turn = ((SystemClock.uptimeMillis() - start) % 240000L) / 240000f;
-                shadePlanet(turn);
-                dst.set(cx - R, cy - R, cx + R, cy + R);
-                c.drawBitmap(planet, null, dst, p);
-                postInvalidateDelayed(50);
-            }
-
             if (logo) {
                 float size = Math.min(h * 0.12f, w * 0.075f);
                 p.setTextSize(size);
@@ -1891,7 +1710,7 @@ final class FeNative extends FrameLayout {
             if (!version.isEmpty()) {
                 p.setTypeface(condensed);
                 p.setTextSize(dp(12));
-                p.setColor(C_DIM);
+                p.setColor(C_MUTED);
                 p.setTextAlign(Paint.Align.RIGHT);
                 c.drawText(version, w - dp(14), h - dp(10), p);
                 p.setTextAlign(Paint.Align.LEFT);

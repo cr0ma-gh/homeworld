@@ -3843,6 +3843,9 @@ void rndDrawScissorBars(bool32 scissorEnabled)
 ----------------------------------------------------------------------------*/
 DEFINE_TASK(rndRenderTask)
 {
+#ifdef __ANDROID__
+    static bool32 gokFeQuiet = FALSE;
+#endif
     static sdword index;
 #ifdef PROFILE_TIMERS
     static sdword y;
@@ -3909,7 +3912,19 @@ DEFINE_TASK(rndRenderTask)
         primErrorMessagePrint();
         //default rendering scheme is primitives on. any
         //functions which want it off should set it back on when done
+#ifdef __ANDROID__
+        {
+            /* native menus: the game's background instead of the old screens,
+               which are still run (their text feeds the native layout) but masked */
+            extern bool32 gokFeBackdropRender(void);
+            gokFeQuiet = gokFeBackdropRender();
+            if (gokFeQuiet) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        }
+#endif
         regFunctionsDraw();                                 //render all regions
+#ifdef __ANDROID__
+        if (gokFeQuiet) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#endif
         primErrorMessagePrint();
         rndFrameCount++;                                    //update frame count
         //draw partial scissor window, if applicable
@@ -4029,7 +4044,11 @@ DEFINE_TASK(rndRenderTask)
         
         mouseDraw();                                        //draw mouse atop everything
       
-        if (universePause || !gameIsRunning)
+        if ((universePause || !gameIsRunning)
+#ifdef __ANDROID__
+            && !gokFeQuiet
+#endif
+            )
         {
             fontMakeCurrent(selGroupFont2);
         	fontPrint(MAIN_WindowWidth - fontWidth(minorBuildVersion) - 2, MAIN_WindowHeight - fontHeight(" ") - 2, colWhite, minorBuildVersion);
