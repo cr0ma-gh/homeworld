@@ -536,6 +536,47 @@ Java_org_homeworld_gok_HomeworldActivity_nativeCpPreview(JNIEnv *env, jobject ob
 #include "rglu.h"
 #include "main.h"
 
+#include "Universe.h"
+#include "ObjTypes.h"
+#include "Light.h"
+#include "Mesh.h"
+#include "render.h"
+
+extern void InitStatDerelictInfo(DerelictStaticInfo *derelictStatInfo, DerelictType derelicttype);
+static float gokFeWorldRadius = 0.0f;            /* model units, before scaleFactor */
+
+/* Kharak: the game's own planet model (derelict PlanetOfOrigin), loaded from
+   the installed data. Level loads free it again; it is reloaded here. */
+static meshdata *gokFeWorldMesh(DerelictStaticInfo **out)
+{
+    DerelictStaticInfo *si = &derelictStaticInfos[PlanetOfOrigin];
+    meshdata *mesh;
+    if (!bitTest(si->staticheader.infoFlags, IF_InfoLoaded) || si->staticheader.LOD == NULL)
+    {
+        if (!fileExists("Derelicts/PlanetOfOrigin.shp", 0)) return NULL;
+        InitStatDerelictInfo(si, PlanetOfOrigin);
+        if (si->staticheader.LOD == NULL) return NULL;
+        bitSet(si->staticheader.infoFlags, IF_InfoLoaded);
+        gokFeWorldRadius = 0.0f;
+    }
+    mesh = (meshdata *)si->staticheader.LOD->level[0].pData;
+    if (mesh == NULL || mesh->nPolygonObjects < 1) return NULL;
+    if (gokFeWorldRadius <= 0.0f)
+    {
+        polygonobject *o = &mesh->object[0];
+        sdword v;
+        for (v = 0; v < o->nVertices; v++)
+        {
+            vertexentry *e = &o->pVertexList[v];
+            float r = (float)sqrt(e->x * e->x + e->y * e->y + e->z * e->z);
+            if (r > gokFeWorldRadius) gokFeWorldRadius = r;
+        }
+        if (gokFeWorldRadius <= 0.0f) gokFeWorldRadius = 1.0f;
+    }
+    *out = si;
+    return mesh;
+}
+
 static int gokFeBgLoaded = 0;
 static float gokFeBgYaw = 0.0f, gokFeBgPitch = -0.08f;   /* where the planet is */
 static bool32 gokFeBgWasGame = FALSE;
@@ -648,6 +689,53 @@ bool32 gokFeBackdropRender(void)
                    0.0f, 0.0f, 1.0f);
     }
     btgRender();
+    {
+        /* Kharak on the left third of the screen, turning slowly */
+        DerelictStaticInfo *si = NULL;
+        meshdata *mesh = gokFeWorldMesh(&si);
+        if (mesh != NULL)
+        {
+            float vfov = DEG_TO_RAD(btgFieldOfView);
+            float hfov = 2.0f * (float)atan(tan(vfov * 0.5f) * w / (h > 0 ? h : 1));
+            float dist = 10000.0f;
+            float scale = dist * (float)tan(vfov * 0.5f) * 0.78f / gokFeWorldRadius;
+            float side = hfov * 0.25f;          /* to the left of the view axis */
+            float yaw = a + side;
+            float pitch = gokFeBgPitch * 0.85f + 0.02f * (float)sin(t * 0.037f);
+            GLfloat lpos[4] = { 0.85f, 0.25f, 0.45f, 0.0f };
+
+            glMatrixMode(GL_PROJECTION);
+            glLoadIdentity();
+            rgluPerspective(btgFieldOfView, w / (h > 0 ? h : 1), dist * 0.2f, dist * 3.0f);
+            glMatrixMode(GL_MODELVIEW);
+            {
+                /* light from the right, given in eye space */
+                extern lightinfo lightDefaultLight;
+                real32 keep[4];
+                memcpy(keep, lightDefaultLight.position, sizeof(keep));
+                lightDefaultLightSet();
+                memcpy(lightDefaultLight.position, lpos, sizeof(keep));
+                glPushMatrix();
+                glLoadIdentity();
+                lightPositionSet();
+                glPopMatrix();
+                memcpy(lightDefaultLight.position, keep, sizeof(keep));
+            }
+            glPushMatrix();
+            glTranslatef((float)(cos(yaw) * cos(pitch)) * dist, (float)(sin(yaw) * cos(pitch)) * dist, (float)sin(pitch) * dist);
+            glRotatef(t * 1.5f, 0.0f, 0.0f, 1.0f);
+            glScalef(scale, scale, scale);
+            rndLightingEnable(TRUE);
+            rndNormalizeEnable(TRUE);
+            glEnable(GL_DEPTH_TEST);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            meshObjectRender(&mesh->object[0], mesh->localMaterial, 0);
+            glDisable(GL_DEPTH_TEST);
+            rndNormalizeEnable(FALSE);
+            rndLightingEnable(FALSE);
+            glPopMatrix();
+        }
+    }
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
     glPopMatrix();
