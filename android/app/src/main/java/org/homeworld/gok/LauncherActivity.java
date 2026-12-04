@@ -38,15 +38,18 @@ public class LauncherActivity extends Activity {
 
     /** Data files the engine (HW_GAME_HOMEWORLD) reads, by their canonical
      *  on-device names. */
-    private static final String[] DATA_FILES = {
-        "Homeworld.big", "HW_Music.wxd", "HW_comp.vce", "Update.big",
-    };
+    private static final String[] DATA_FILES = BuildConfig.DEMO
+        ? new String[] { "HomeworldDL.big", "DL_Music.wxd", "DL_Demo.vce", "Update.big" }
+        : new String[] { "Homeworld.big", "HW_Music.wxd", "HW_comp.vce", "Update.big" };
     /** Files the engine refuses to start without: utyGameSystemsPreInit()
      *  aborts when the music (HW_Music.wxd) or speech (HW_comp.vce) archive is
      *  missing, not only Homeworld.big. Only Update.big is optional. */
-    private static final String[] REQUIRED_FILES = {
-        "Homeworld.big", "HW_Music.wxd", "HW_comp.vce",
-    };
+    private static final String[] REQUIRED_FILES = BuildConfig.DEMO
+        ? new String[] { "HomeworldDL.big", "DL_Music.wxd", "DL_Demo.vce", "Update.big" }
+        : new String[] { "Homeworld.big", "HW_Music.wxd", "HW_comp.vce" };
+    /** Demo edition: marker written after the bundled data has been extracted,
+     *  holding the versionCode it came from, so an APK update re-extracts. */
+    private static final String DEMO_MARKER = ".demo-data-version";
     /** Suffix of the in-progress copy; renamed into place only once complete. */
     private static final String PARTIAL_SUFFIX = ".partial";
 
@@ -73,6 +76,15 @@ public class LauncherActivity extends Activity {
             return;
         }
 
+        // Demo edition: the data ships inside the APK; unpack it once.
+        if (BuildConfig.DEMO && !copying) {
+            copying = true;
+            final android.content.Context app = getApplicationContext();
+            new Thread(new Runnable() {
+                @Override public void run() { extractDemoAndLaunch(app); }
+            }, "gok-demo-extract").start();
+        }
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
@@ -87,7 +99,8 @@ public class LauncherActivity extends Activity {
         title.setGravity(Gravity.CENTER);
 
         statusView = new TextView(this);
-        statusView.setText(copying ? "Copying game data…"
+        statusView.setText(BuildConfig.DEMO ? "Preparing demo data…"
+            : copying ? "Copying game data…"
             : "The Homeworld game data is not installed.\n\n"
             + "Tap below and select the folder on your device that contains "
             + "Homeworld.big, HW_Music.wxd and HW_comp.vce (and Update.big, if "
@@ -109,6 +122,7 @@ public class LauncherActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(pickButton, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (BuildConfig.DEMO) pickButton.setVisibility(View.GONE);
         setContentView(root);
     }
 
@@ -146,7 +160,82 @@ public class LauncherActivity extends Activity {
             File f = new File(dir, name);
             if (!f.isFile() || f.length() <= 0) return false;
         }
+        if (BuildConfig.DEMO) {
+            return String.valueOf(BuildConfig.VERSION_CODE).equals(readMarker(new File(dir, DEMO_MARKER)));
+        }
         return true;
+    }
+
+    private static String readMarker(File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] b = new byte[32];
+            int n = in.read(b);
+            return n > 0 ? new String(b, 0, n, java.nio.charset.StandardCharsets.US_ASCII).trim() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Demo edition: copy the data archives bundled in the APK's assets into
+     *  the engine's data dir (same atomic .partial + rename as the SAF copy). */
+    private static void extractDemoAndLaunch(android.content.Context ctx) {
+        String error = null;
+        try {
+            File outDir = ctx.getExternalFilesDir(null);
+            if (outDir == null) throw new Exception("No external files dir");
+            outDir.mkdirs();
+            File marker = new File(outDir, DEMO_MARKER);
+            marker.delete();
+            byte[] buf = new byte[1 << 16];
+            for (String name : DATA_FILES) {
+                File dest = new File(outDir, name);
+                File tmp  = new File(outDir, name + PARTIAL_SUFFIX);
+                Log.i("GoK", "Extracting demo " + name);
+                try (InputStream in = ctx.getAssets().open(name);
+                     FileOutputStream out = new FileOutputStream(tmp)) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    out.getFD().sync();
+                } catch (Exception e) {
+                    tmp.delete();
+                    throw new Exception("Failed extracting " + name + ": " + e.getMessage());
+                }
+                if (dest.exists() && !dest.delete()) {
+                    tmp.delete();
+                    throw new Exception("Cannot replace " + name);
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.delete();
+                    throw new Exception("Cannot install " + name);
+                }
+            }
+            try (FileOutputStream out = new FileOutputStream(marker)) {
+                out.write(String.valueOf(BuildConfig.VERSION_CODE)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                out.getFD().sync();
+            }
+        } catch (Exception e) {
+            Log.e("GoK", "Demo data extraction failed", e);
+            error = "Could not prepare the demo data: " + e.getMessage()
+                  + "\nCheck the free storage space and restart the app.";
+        }
+        postResult(error);
+    }
+
+    /** Deliver a copy/extract result on the main thread to the visible instance
+     *  (the starting one may have been re-created meanwhile). */
+    private static void postResult(final String err) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                copying = false;
+                LauncherActivity a = visible;
+                if (a != null && !a.isFinishing()) {
+                    a.onCopyFinished(err);
+                } else if (err != null) {
+                    pendingError = err;
+                }
+            }
+        });
     }
 
     private static String missingList(File dir) {
@@ -260,28 +349,14 @@ public class LauncherActivity extends Activity {
             error = e.getMessage();
         }
 
-        final String err = error;
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
-            @Override public void run() {
-                copying = false;
-                // The instance that started the copy may have been destroyed
-                // (and re-created) meanwhile: report to the visible one, or keep
-                // the result for the next onResume.
-                LauncherActivity a = visible;
-                if (a != null && !a.isFinishing()) {
-                    a.onCopyFinished(err);
-                } else if (err != null) {
-                    pendingError = err;
-                }
-            }
-        });
+        postResult(error);
     }
 
     private void onCopyFinished(String err) {
         if (err == null) {
             startGame();
         } else {
-            if (pickButton != null) pickButton.setEnabled(true);
+            if (pickButton != null && !BuildConfig.DEMO) pickButton.setEnabled(true);
             if (statusView != null) statusView.setText(err);
             Toast.makeText(this, err, Toast.LENGTH_LONG).show();
         }

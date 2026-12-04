@@ -92,3 +92,6 @@ cscope.out
 *.DS_Store
 compile_commands.json
 .cache/
+
+# Demo data downloaded by the Android build (app/build.gradle)
+android/.demo-cache/

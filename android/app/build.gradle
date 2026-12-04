@@ -9,8 +9,8 @@ android {
         applicationId 'org.homeworld.gok'
         minSdkVersion 21
         targetSdkVersion 34
-        versionCode 5
-        versionName '0.4-touch-hud'
+        versionCode 6
+        versionName '0.5'
         externalNativeBuild {
             cmake {
                 // ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES makes the NDK link the
@@ -47,6 +47,33 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig true
+    }
+
+    /* Two editions from the same code:
+         full  the complete game; the player supplies the retail data, which
+               LauncherActivity copies in on first run.
+         demo  the downloadable Homeworld demo, its data bundled in the APK so
+               it plays with nothing else to install. Own applicationId, so it
+               installs alongside the full edition. */
+    flavorDimensions 'edition'
+    productFlavors {
+        full {
+            dimension 'edition'
+            buildConfigField 'boolean', 'DEMO', 'false'
+            externalNativeBuild { cmake { arguments '-DHW_GAME_VARIANT=HOMEWORLD' } }
+        }
+        demo {
+            dimension 'edition'
+            applicationIdSuffix '.demo'
+            versionNameSuffix '-demo'
+            buildConfigField 'boolean', 'DEMO', 'true'
+            externalNativeBuild { cmake { arguments '-DHW_GAME_VARIANT=DEMO' } }
+        }
+    }
+    sourceSets.demo.assets.srcDirs += "$buildDir/generated/demo-assets"
+
     buildTypes {
         release {
             minifyEnabled false
@@ -76,4 +103,65 @@ dependencies {
     // Folder picker (Storage Access Framework) used by LauncherActivity to let
     // the user point at the game-data folder and copy it into the app.
     implementation 'androidx.documentfile:documentfile:1.0.1'
+}
+
+/* ---------------------------------------------------------------------------
+   Demo data for the "demo" flavor: the project's demo-assets archive (the same
+   one the WebAssembly build uses, subprojects/demo-assets.wrap), downloaded once
+   into android/.demo-cache, checked against a pinned SHA-256 and unpacked into
+   the demo flavor's generated assets. Nothing is committed to git.
+   --------------------------------------------------------------------------- */
+def demoAssetsUrl    = 'https://gitlab.com/gardens-of-kadesh/demo-assets/-/archive/1.05/demo-assets-1.05.tar.gz'
+def demoAssetsSha256 = 'aa4df87ab95688970d91eb37b6a7ce8b69c5bf6f7ee963f75c098a4c1fb1f03d'
+def demoAssetsTar    = rootProject.file('.demo-cache/demo-assets-1.05.tar.gz')
+
+def sha256Of = { File f ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    f.withInputStream { is ->
+        byte[] buf = new byte[1 << 16]
+        int n
+        while ((n = is.read(buf)) != -1) md.update(buf, 0, n)
+    }
+    md.digest().encodeHex().toString()
+}
+
+tasks.register('downloadDemoAssets') {
+    outputs.file demoAssetsTar
+    doLast {
+        if (demoAssetsTar.exists() && sha256Of(demoAssetsTar) == demoAssetsSha256) return
+        demoAssetsTar.parentFile.mkdirs()
+        def tmp = new File(demoAssetsTar.path + '.part')
+        logger.lifecycle("Downloading demo data: ${demoAssetsUrl}")
+        new URL(demoAssetsUrl).withInputStream { i -> tmp.withOutputStream { o -> o << i } }
+        def got = sha256Of(tmp)
+        if (got != demoAssetsSha256) {
+            tmp.delete()
+            throw new GradleException("Demo data checksum mismatch: expected ${demoAssetsSha256}, got ${got}")
+        }
+        if (demoAssetsTar.exists()) demoAssetsTar.delete()
+        if (!tmp.renameTo(demoAssetsTar)) throw new GradleException("Cannot write ${demoAssetsTar}")
+    }
+}
+
+tasks.register('extractDemoAssets', Sync) {
+    dependsOn 'downloadDemoAssets'
+    from(tarTree(resources.gzip(demoAssetsTar))) {
+        include 'demo-assets-1.05/assets/*.big', 'demo-assets-1.05/assets/*.wxd',
+                'demo-assets-1.05/assets/*.vce'
+        eachFile { details ->
+            // flatten; the archive ships the voice file lower-case but the
+            // engine (utility.c) opens "DL_Demo.vce"
+            def name = details.name == 'DL_demo.vce' ? 'DL_Demo.vce' : details.name
+            details.path = name
+        }
+        includeEmptyDirs = false
+    }
+    into "$buildDir/generated/demo-assets"
+}
+
+tasks.configureEach { t ->
+    if (t.name.contains('Demo') && t.name != 'extractDemoAssets' && t.name != 'downloadDemoAssets'
+            && (t.name.contains('Assets') || t.name.toLowerCase().contains('lint'))) {
+        t.dependsOn 'extractDemoAssets'
+    }
 }

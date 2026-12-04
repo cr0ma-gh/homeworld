@@ -11,8 +11,11 @@
 #   ANDROID_KEYSTORE_*   credenziali firma (vedi app/build.gradle)
 #
 # Uso:
-#   ./build-local.sh            # assembleRelease (APK firmato)
-#   ./build-local.sh debug      # assembleDebug
+#   ./build-local.sh            # assembleRelease (APK firmati, full + demo)
+#   ./build-local.sh debug      # assembleDebug   (full + demo)
+#   ./build-local.sh full       # assembleFullRelease (senza dati, li copia l'utente)
+#   ./build-local.sh demo       # assembleDemoRelease (dati della demo inclusi,
+#                               #   scaricati da gitlab e verificati via sha256)
 #   ./build-local.sh <task>     # qualsiasi task gradle
 #
 set -euo pipefail
@@ -72,6 +75,8 @@ GRADLE_TASK="assembleRelease"
 case "${1:-}" in
     ""|release) GRADLE_TASK="assembleRelease" ;;
     debug)      GRADLE_TASK="assembleDebug" ;;
+    full)       GRADLE_TASK="assembleFullRelease" ;;
+    demo)       GRADLE_TASK="assembleDemoRelease" ;;
     *)          GRADLE_TASK="$1" ;;
 esac
 

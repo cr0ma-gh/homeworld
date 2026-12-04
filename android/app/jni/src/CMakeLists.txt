@@ -61,12 +61,21 @@ target_include_directories(main PRIVATE
     ${SDL_NET_DIR}
     ${GL4ES_INC})
 
+# Which data set the engine is built for, chosen per Gradle product flavor
+# (app/build.gradle passes -DHW_GAME_VARIANT=...). main.h requires exactly one of
+# HW_GAME_HOMEWORLD / HW_GAME_RAIDER_RETREAT / HW_GAME_DEMO:
+#   HOMEWORLD  "full" flavor: retail data (Homeworld.big, HW_Music.wxd,
+#              HW_comp.vce, optional Update.big), installed by the player via
+#              LauncherActivity.
+#   DEMO       "demo" flavor: the downloadable demo (HomeworldDL.big,
+#              DL_Music.wxd, DL_Demo.vce, Update.big), bundled in the APK.
+set(HW_GAME_VARIANT "HOMEWORLD" CACHE STRING "HOMEWORLD or DEMO")
+if(NOT HW_GAME_VARIANT MATCHES "^(HOMEWORLD|DEMO)$")
+    message(FATAL_ERROR "HW_GAME_VARIANT must be HOMEWORLD or DEMO, got '${HW_GAME_VARIANT}'")
+endif()
+
 target_compile_definitions(main PRIVATE
-    # HW_GAME_HOMEWORLD = full retail data (Homeworld.big, HW_Music.wxd,
-    # HW_comp.vce, optional Update.big). The player installs this data themselves
-    # via LauncherActivity (it is no longer bundled in the APK). main.h:19
-    # requires exactly one of HW_GAME_HOMEWORLD/HW_GAME_RAIDER_RETREAT/HW_GAME_DEMO.
-    HW_GAME_HOMEWORLD
+    HW_GAME_${HW_GAME_VARIANT}
     ARM
     HW_PTR_64
     HW_PTR_64_FIX_ME
