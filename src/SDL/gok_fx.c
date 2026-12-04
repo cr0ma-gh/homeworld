@@ -33,6 +33,11 @@ extern sdword MAIN_WindowWidthActual, MAIN_WindowHeightActual;
 
 static volatile int gokFxLevel = 2;   /* set by the UI thread */
 static bool32 gokFxBroken = FALSE;    /* a GL failure: stay off */
+/* Set by mrRegionDraw when the 3D view was drawn this frame. Full-screen
+   managers (Launch, ...) do not redraw the whole frame: they draw changed
+   regions over the previous one. Post-processing such a frame would grade
+   the already graded image again every frame, so only fresh frames are. */
+bool32 gokFxSceneRendered = FALSE;
 
 static GLuint gokFxProgBright = 0, gokFxProgBlur = 0, gokFxProgFinal = 0;
 static GLuint gokFxScene = 0, gokFxBloomTex[2] = { 0, 0 }, gokFxFbo[2] = { 0, 0 };
@@ -275,7 +280,10 @@ void gokFxApply(void)
     int w = MAIN_WindowWidthActual, h = MAIN_WindowHeightActual;
     GLint prevTex0 = 0, prevTex1 = 0, prevActive = 0, prevProg = 0, prevFbo = 0;
 
-    if (level <= 0 || gokFxBroken || !gameIsRunning || w <= 0 || h <= 0) return;
+    bool32 fresh = gokFxSceneRendered;
+    gokFxSceneRendered = FALSE;
+
+    if (!fresh || level <= 0 || gokFxBroken || !gameIsRunning || w <= 0 || h <= 0) return;
 
     while (glGetError() != GL_NO_ERROR) { }   /* don't blame us for older errors */
 

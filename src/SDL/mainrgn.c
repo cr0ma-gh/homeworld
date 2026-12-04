@@ -5571,6 +5571,12 @@ void mrRegionDraw(regionhandle reg)
         mrCamera = &defaultCamera;
     }
     rndMainViewRender(mrCamera);
+#ifdef __ANDROID__
+    {
+        extern bool32 gokFxSceneRendered;   /* gok_fx.c: a fresh 3D frame to post-process */
+        gokFxSceneRendered = TRUE;
+    }
+#endif
 
     if (feStack[feStackIndex].screen == NULL)
         mouseCursorTextDraw();
