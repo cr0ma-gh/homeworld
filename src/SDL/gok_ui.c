@@ -551,15 +551,27 @@ static meshdata *gokFeWorldMesh(DerelictStaticInfo **out)
 {
     DerelictStaticInfo *si = &derelictStaticInfos[PlanetOfOrigin];
     meshdata *mesh;
+    static int settle = 0, failed = 0;
     if (!bitTest(si->staticheader.infoFlags, IF_InfoLoaded) || si->staticheader.LOD == NULL)
     {
-        if (!fileExists("Derelicts/PlanetOfOrigin.shp", 0)) return NULL;
+        /* not during start-up: wait until the menus have been up a while */
+        if (failed || ++settle < 45) return NULL;
+        settle = 0;
+        if (!fileExists("Derelicts/PlanetOfOrigin.shp", 0)) { failed = 1; return NULL; }
         InitStatDerelictInfo(si, PlanetOfOrigin);
-        if (si->staticheader.LOD == NULL) return NULL;
+        if (si->staticheader.LOD == NULL) { failed = 1; return NULL; }
         bitSet(si->staticheader.infoFlags, IF_InfoLoaded);
         {
+            /* upload its textures; the loading-screen bars stay quiet */
             extern void trRegistryRefresh(void);
-            trRegistryRefresh();                 /* upload its textures */
+            extern int gokHorseRaceMute;
+            extern bool32 hrAbortLoadingGame;
+            bool32 abortWas = hrAbortLoadingGame;
+            hrAbortLoadingGame = FALSE;
+            gokHorseRaceMute = 1;
+            trRegistryRefresh();
+            gokHorseRaceMute = 0;
+            hrAbortLoadingGame = abortWas;
         }
         gokFeWorldRadius = 0.0f;
     }

@@ -1143,8 +1143,15 @@ void horseRaceWaitForNetworkGameStartShutdown(void)
 
 real32 lasttime;
 
+#ifdef __ANDROID__
+int gokHorseRaceMute = 0;       /* gok_ui.c: texture refresh outside a level load */
+#endif
+
 void HorseRaceBeginBar(uword barnum)
 {
+#ifdef __ANDROID__
+    if (gokHorseRaceMute) return;
+#endif
     //udword i;
     HorsePacket packet;
     lasttime = 0.0f;
@@ -1416,6 +1423,9 @@ bool32 HorseRaceNext(real32 percent)
     real32 temptime;
     udword i;
     sdword dontrenderhack = FALSE;
+#ifdef __ANDROID__
+    if (gokHorseRaceMute) return FALSE;
+#endif
     bool32 sendhrpackethack = FALSE;
 //    static real32 lastper = 0.0f;
     static sdword modulusCounter = 0;
