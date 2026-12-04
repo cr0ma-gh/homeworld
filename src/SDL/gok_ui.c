@@ -544,6 +544,8 @@ Java_org_homeworld_gok_HomeworldActivity_nativeCpPreview(JNIEnv *env, jobject ob
 
 extern void InitStatDerelictInfo(DerelictStaticInfo *derelictStatInfo, DerelictType derelicttype);
 static float gokFeWorldRadius = 0.0f;            /* model units, before scaleFactor */
+static float gokFeWorldC[3] = { 0, 0, 1 };       /* where the (partial) model's surface is */
+static sdword gokFeWorldScheme = 0;
 
 /* Kharak: the game's own planet model (derelict PlanetOfOrigin), loaded from
    the installed data. Level loads free it again; it is reloaded here. */
@@ -581,13 +583,26 @@ static meshdata *gokFeWorldMesh(DerelictStaticInfo **out)
     {
         polygonobject *o = &mesh->object[0];
         sdword v;
+        double cx = 0, cy = 0, cz = 0, cl;
         for (v = 0; v < o->nVertices; v++)
         {
             vertexentry *e = &o->pVertexList[v];
             float r = (float)sqrt(e->x * e->x + e->y * e->y + e->z * e->z);
             if (r > gokFeWorldRadius) gokFeWorldRadius = r;
+            cx += e->x; cy += e->y; cz += e->z;
         }
         if (gokFeWorldRadius <= 0.0f) gokFeWorldRadius = 1.0f;
+        cl = sqrt(cx * cx + cy * cy + cz * cz);
+        if (cl > 1e-6)
+        {
+            gokFeWorldC[0] = (float)(cx / cl); gokFeWorldC[1] = (float)(cy / cl); gokFeWorldC[2] = (float)(cz / cl);
+        }
+        /* the colour scheme its textures were registered for (UnivUpdate.c) */
+        gokFeWorldScheme = 0;
+        for (v = 0; v < MAX_MULTIPLAYER_PLAYERS; v++)
+        {
+            if (si->teamColor[v]) { gokFeWorldScheme = v; break; }
+        }
     }
     *out = si;
     return mesh;
@@ -711,14 +726,26 @@ bool32 gokFeBackdropRender(void)
         meshdata *mesh = gokFeWorldMesh(&si);
         if (mesh != NULL)
         {
+            /* eye space: the planet's centre in the bottom-left corner, its
+               surface turned toward the camera and the upper right, so the
+               open side of the (partial) model stays off screen */
             float vfov = DEG_TO_RAD(btgFieldOfView);
-            float hfov = 2.0f * (float)atan(tan(vfov * 0.5f) * w / (h > 0 ? h : 1));
+            float aspect = w / (h > 0 ? h : 1);
+            float ty = (float)tan(vfov * 0.5f), tx = ty * aspect;
             float dist = 10000.0f;
-            float scale = dist * (float)tan(vfov * 0.5f) * 0.78f / gokFeWorldRadius;
-            float side = hfov * 0.25f;          /* to the left of the view axis */
-            float yaw = a + side;
-            float pitch = gokFeBgPitch * 0.85f + 0.02f * (float)sin(t * 0.037f);
-            GLfloat lpos[4] = { 0.85f, 0.25f, 0.45f, 0.0f };
+            float radius = dist * ty * 1.05f;
+            float scale = radius / gokFeWorldRadius;
+            float u[3] = { 0.42f, 0.42f, 1.0f }, ul, c[3], axis[3], dot, ang;
+            GLfloat lpos[4] = { 0.65f, 0.55f, 0.55f, 0.0f };
+            ul = (float)sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+            u[0] /= ul; u[1] /= ul; u[2] /= ul;
+            c[0] = gokFeWorldC[0]; c[1] = gokFeWorldC[1]; c[2] = gokFeWorldC[2];
+            axis[0] = c[1] * u[2] - c[2] * u[1];
+            axis[1] = c[2] * u[0] - c[0] * u[2];
+            axis[2] = c[0] * u[1] - c[1] * u[0];
+            dot = c[0] * u[0] + c[1] * u[1] + c[2] * u[2];
+            ang = (float)(acos(dot < -1 ? -1 : dot > 1 ? 1 : dot) * 180.0 / M_PI);
+            if (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] < 1e-8f) { axis[0] = 1; axis[1] = 0; axis[2] = 0; }
 
             glMatrixMode(GL_PROJECTION);
             glLoadIdentity();
@@ -743,8 +770,10 @@ bool32 gokFeBackdropRender(void)
                 glLightfv(GL_LIGHT0, GL_AMBIENT, amb);
             }
             glPushMatrix();
-            glTranslatef((float)(cos(yaw) * cos(pitch)) * dist, (float)(sin(yaw) * cos(pitch)) * dist, (float)sin(pitch) * dist);
-            glRotatef(t * 1.5f, 0.0f, 0.0f, 1.0f);
+            glLoadIdentity();
+            glTranslatef(-tx * dist * 0.97f, -ty * dist * 0.95f, -dist);
+            glRotatef(t * 1.2f, u[0], u[1], u[2]);       /* slow turn, the open side stays away */
+            glRotatef(ang, axis[0], axis[1], axis[2]);
             glScalef(scale, scale, scale);
             /* as the game draws its homeworld: textured, lit, back faces
                culled, no depth test (a convex body) */
@@ -756,7 +785,7 @@ bool32 gokFeBackdropRender(void)
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
             glColor4ub(255, 255, 255, 255);
-            meshObjectRender(&mesh->object[0], mesh->localMaterial, 0);
+            meshObjectRender(&mesh->object[0], mesh->localMaterial, gokFeWorldScheme);
             rndTextureEnable(FALSE);
             rndNormalizeEnable(FALSE);
             rndLightingEnable(FALSE);
