@@ -531,6 +531,24 @@ final class FeNative extends FrameLayout {
         RectF bounds = new RectF(0, 0, logicalW, logicalH);
         associate(els);
         El title = takeTitle(els, bounds, 0.2f);
+
+        /* only buttons (and texts / printed values): a menu, frames or not */
+        boolean onlyButtons = true;
+        int nButtons = 0;
+        for (El e : els) {
+            if (e.used || cpHidden(e)) continue;
+            if (e.k == 'b' || e.k == 't') nButtons++;
+            else if (e.k == 'u' ? e.minus != null : (e.k != 's' && e.k != 'p' && e.k != 'v')) { onlyButtons = false; break; }
+        }
+        if (onlyButtons && nButtons > 0) {
+            List<El> btns = new ArrayList<El>(), other = new ArrayList<El>();
+            for (El e : els) {
+                if (e.used || cpHidden(e) || e.k == 'p' || e.k == 'v') continue;
+                if (e.k == 'b' || e.k == 't') btns.add(e); else other.add(e);
+            }
+            return menuPage(title, btns, new ArrayList<El>(), other);
+        }
+
         List<El> loose = new ArrayList<El>();
         List<Card> cards = cards(els, bounds, loose);
 
@@ -608,14 +626,18 @@ final class FeNative extends FrameLayout {
         if (quit != null) buttons.remove(quit);
 
         LinearLayout win = window();
-        win.addView(titleBar(title != null ? title.text : "GAME MENU"));
+        View tb = titleBar(title != null ? title.text : "GAME MENU");
+        ((TextView) ((LinearLayout) tb).getChildAt(0)).setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(18));
+        win.addView(tb);
         LinearLayout col = new LinearLayout(getContext());
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(14), dp(12), dp(14), dp(14));
+        col.setPadding(dp(12), dp(10), dp(12), dp(12));
         for (El b : buttons) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
-            lp.bottomMargin = dp(6);
-            col.addView(button(b, false, true), lp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+            lp.bottomMargin = dp(5);
+            TextView bt = button(b, false, true);
+            bt.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(14));
+            col.addView(bt, lp);
         }
         sortReading(rest);
         for (El e : rest) {
@@ -627,15 +649,17 @@ final class FeNative extends FrameLayout {
             } else if (e.k == 's') addItem(col, e, rest);
         }
         if (quit != null) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
-            lp.topMargin = dp(18);
-            col.addView(button(quit, true, true), lp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+            lp.topMargin = dp(16);
+            TextView qt = button(quit, true, true);
+            qt.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(14));
+            col.addView(qt, lp);
         }
         ScrollView sv = scroller();
         sv.addView(col);
         win.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        final int w = dp(Math.min(380, widthDp() * 0.46f));
+        final int w = dp(Math.min(330, widthDp() * 0.36f));
         FrameLayout holder = new FrameLayout(getContext()) {
             @Override protected void onMeasure(int ws, int hs) {
                 super.onMeasure(ws, hs);
@@ -1759,7 +1783,7 @@ final class FeNative extends FrameLayout {
                     sphLon[i] = (int) ((lonA / (2 * Math.PI) + 0.5f) * TEX_W * 16);   /* 1/16 texel */
                     float diff = nx * lx + ny * ly + nz * lz;
                     float light = Math.max(0f, diff);
-                    light = (float) Math.pow(light, 0.8f) * 1.08f + 0.035f;
+                    light = (float) Math.pow(light, 0.75f) * 1.15f + 0.05f;
                     float limb = 0.75f + 0.25f * nz;                    /* limb darkening */
                     float edge = (float) Math.pow(1f - nz, 3f);         /* atmosphere scatter */
                     float rim = edge * Math.max(0f, diff + 0.25f) * 1.4f;
