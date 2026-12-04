@@ -29,6 +29,9 @@
 #include "Tutor.h"
 #include "UIControls.h"
 #include "utility.h"
+#ifdef __ANDROID__
+#include "gok_ui.h"
+#endif
 
 #ifndef SW_Render
     #ifdef _WIN32
@@ -805,7 +808,13 @@ void feUserRegionDraw(regionhandle region)
     {
         return;                                             //skip rather than call NULL
     }
+#ifdef __ANDROID__
+    gokUiRegionDrawBegin(region);                           //native menus read what it prints
+    function(atom, region);
+    gokUiRegionDrawEnd();
+#else
     function(atom, region);                                 //call the draw function
+#endif
 }
 
 /*-----------------------------------------------------------------------------
@@ -3497,6 +3506,7 @@ regionhandle feFindRadioButtonRegion(regionhandle temp, bool32 selected)
     to the engine, so behaviour is unchanged.
 =============================================================================*/
 #include "gok_ui.h"
+void uicListWindowViewSelection(listwindowhandle listhandle);   /* UIControls.c */
 
 static const char *feUiAtomText(featom *atom)
 {
@@ -3510,13 +3520,99 @@ static const char *feUiAtomText(featom *atom)
     return string;
 }
 
+/* Screens that stay engine-drawn: they belong to the game view itself
+   (HUD, context menus, sensors, loading race, managers in the tutorial). */
+bool32 feUiLegacyScreen(fescreen *screen)
+{
+    static const char *keep[] = {
+        "RightClickMenu", "Group_Formations_submenu", "Group_Tactics_submenu", "PlayerListRightClick",
+        "Say_Chatting_Screen", "Allies_Chatting_Screen", "Horse_Race", "HyperspaceRollCall",
+        "Sensors_manager", "FleetIntel", "Task_Bar", "Trader_Interface", "Single_Player_Objective",
+        "Fleet_manager", "Construction", "Launch_Manager", "Research", NULL };
+    sdword i;
+    if (screen == NULL || screen->name == NULL) return TRUE;
+    for (i = 0; keep[i] != NULL; i++)
+    {
+        if (strncmp(screen->name, keep[i], strlen(keep[i])) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Is the atom's control a pop-up (dialog) screen? */
+static bool32 feUiScreenIsPopup(fescreen *screen)
+{
+    sdword a;
+    for (a = 0; a < screen->nAtoms; a++)
+    {
+        if (bitTest(screen->atoms[a].flags, FAF_Popup)) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Text an engine list item draws, captured from its own draw callback. */
+static void feUiListItemText(listwindowhandle lw, listitemhandle item, char *out, int size)
+{
+    rectangle rect;
+    out[0] = '\0';
+    if (lw->itemdraw == NULL) return;
+    rect.x0 = lw->reg.rect.x0;
+    rect.x1 = lw->reg.rect.x1;
+    rect.y0 = 0;
+    rect.y1 = lw->itemheight;
+    {
+        GLboolean depthMask = GL_TRUE;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);    /* read it, draw nothing */
+        glDepthMask(GL_FALSE);
+        gokUiCaptureBegin(out, size);
+        lw->itemdraw(&rect, item);
+        gokUiCaptureEnd();
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(depthMask);
+    }
+}
+
+/*-----------------------------------------------------------------------------
+    Snapshot of the front-end stack for the native (Android) menus.
+    "screens": [[index, "name", popup], ...]
+    "atoms":   [[id, kind, x0, y0, x1, y1, state, "name", "text", extra...], ...]
+      id    = screen * 256 + atom index
+      kind  b button, t toggle, c check box, r radio, s static text,
+            p frame, v divider, l list, e text entry, H/V slider,
+            u engine-drawn user region
+      state 1 checked, 2 disabled, 4 picture button, 64 filled, 128 bordered, 256 pop-up
+      extra s: font height (unscaled), justification (1 left 2 right 3 centre)
+            H/V: value, max
+            l: selected index, ["item", ...]   (columns separated by tabs)
+            e: (text is the field's contents)
+            u: (text is what the region printed last time it drew)
+-----------------------------------------------------------------------------*/
 void feUiWrite(GokJson *j)
 {
-    sdword s, a;
+    sdword s, a, first_s = 1;
     bool32 first = TRUE;
+    static char item[256];
 
-    gjf(j, "\"w\":%d,\"h\":%d,\"atoms\":[", (int)MAIN_WindowWidth, (int)MAIN_WindowHeight);
+    /* only screens above the last engine-drawn one are replaced */
     for (s = 1; s <= feStackIndex; s++)
+    {
+        if (feStack[s].screen != NULL && feUiLegacyScreen(feStack[s].screen)) first_s = s + 1;
+    }
+
+    gjf(j, "\"w\":%d,\"h\":%d,\"game\":%d,\"screens\":[", (int)MAIN_WindowWidth, (int)MAIN_WindowHeight,
+        (int)(gameIsRunning ? 1 : 0));
+    for (s = first_s; s <= feStackIndex; s++)
+    {
+        fescreen *screen = feStack[s].screen;
+        if (screen == NULL || feStack[s].baseRegion == NULL) continue;
+        gjf(j, "%s[%d,", first ? "" : ",", (int)s);
+        gjs(j, screen->name);
+        gjf(j, ",%d]", feUiScreenIsPopup(screen) ? 1 : 0);
+        first = FALSE;
+    }
+    gjf(j, "],\"atoms\":[");
+    first = TRUE;
+    for (s = first_s; s <= feStackIndex; s++)
     {
         fescreen *screen = feStack[s].screen;
         if (screen == NULL || feStack[s].baseRegion == NULL) continue;
@@ -3526,10 +3622,9 @@ void feUiWrite(GokJson *j)
             regionhandle reg = (regionhandle)atom->region;
             char kind;
             udword st = 0;
-            sdword fh = 0, tw = 0;
             const char *txt = "";
 
-            if (reg == NULL) continue;
+            if (reg == NULL || bitTest(atom->flags, FAF_Hidden)) continue;
             switch (atom->type)
             {
                 case FA_Button:
@@ -3539,50 +3634,160 @@ void feUiWrite(GokJson *j)
                 case FA_ToggleButton:  kind = 't'; break;
                 case FA_RadioButton:   kind = 'r'; break;
                 case FA_StaticText:    kind = 's'; break;
-                case FA_DecorativeRegion:
-                case FA_OpaqueDecorativeRegion: kind = 'h'; break;  /* artwork: logos, notches */
                 case FA_Divider:       kind = 'v'; break;
-                case FA_UserRegion:
+                case FA_ListWindow:    kind = 'l'; break;
+                case FA_TextEntry:     kind = 'e'; break;
+                case FA_HorizSlider:   kind = 'H'; break;
+                case FA_VertSlider:    kind = 'V'; break;
+                case FA_UserRegion:    kind = 'u'; break;
+                case FA_DecorativeRegion:
+                case FA_OpaqueDecorativeRegion:
                 case FA_ScrollBar:
                 case FA_StatusBar:
-                case FA_TextEntry:
                 case FA_ListViewExpandButton:
                 case FA_TitleBar:
                 case FA_MenuItem:
-                case FA_CutoutRegion:
-                case FA_ListWindow:
-                case FA_HorizSlider:
-                case FA_VertSlider:    kind = 'h'; break;   /* engine-drawn content */
-                default:                                     /* plain rectangle */
-                    kind = bitTest(atom->flags, FAF_Background) ? 'g' : 'p';   /* g: backdrop fill */
+                case FA_CutoutRegion:  continue;            /* legacy art / engine plumbing */
+                default:
+                    if (bitTest(atom->flags, FAF_Background)) continue;
+                    kind = 'p';
                     break;
             }
-            if (kind != 'h' && (bitTest(atom->flags, FAF_Hidden) || reg->drawFunction == NULL)) continue;
+            if (kind != 'u' && kind != 'l' && kind != 'e' && reg->drawFunction == NULL) continue;
             if (bitTest(atom->status, FAS_Checked)) st |= 1;
             if (bitTest(atom->flags, FAF_Disabled) || bitTest(reg->status, RSF_RegionDisabled)) st |= 2;
-            if (atom->type == FA_BitmapButton) st |= 4;
             if (bitTest(atom->flags, FAF_ContentsVisible)) st |= 64;
             if (bitTest(atom->flags, FAF_BorderVisible)) st |= 128;
             if (bitTest(atom->flags, FAF_Popup)) st |= 256;
+            if (atom->type == FA_BitmapButton) st |= 4;
+            if (kind == 'p' && (st & (64 | 128)) == 0) continue;
+
+            if (kind == 's') txt = feUiAtomText(atom);
+            else if (kind == 'e') txt = ((textentryhandle)reg)->textBuffer;
+            else if (kind == 'u') txt = gokUiRegionText(reg);
+
+            gjf(j, "%s[%d,\"%c\",%d,%d,%d,%d,%u,", first ? "" : ",", (int)(s * 256 + a), kind,
+                (int)reg->rect.x0, (int)reg->rect.y0, (int)reg->rect.x1, (int)reg->rect.y1, (unsigned)st);
+            gjs(j, atom->name);
+            gjf(j, ",");
+            gjs(j, txt);
             if (kind == 's')
             {
                 fonthandle save = fontMakeCurrent((fonthandle)atom->attribs);
-                fh = fontHeight(" ");
-                txt = feUiAtomText(atom);
-                tw = fontWidth((char *)txt);
+                sdword fh = fontHeight(" ");
                 fontMakeCurrent(save);
-                st |= (udword)((atom->flags & FAM_Justification) >> 16) << 4;   /* 1 left, 2 right, 3 centre */
+                gjf(j, ",%d,%d", (int)fh, (int)((atom->flags & FAM_Justification) >> 16));
             }
-            gjf(j, "%s[\"%c\",%d,%d,%d,%d,%u,%d,%u,", first ? "" : ",", kind,
-                (int)reg->rect.x0, (int)reg->rect.y0, (int)reg->rect.x1, (int)reg->rect.y1,
-                (unsigned)st, (int)fh,
-                (unsigned)((colRed(atom->contentColor) << 16) | (colGreen(atom->contentColor) << 8) |
-                           colBlue(atom->contentColor)));
-            gjs(j, txt);
-            gjf(j, ",%d,%d]", (int)tw, (int)s);
+            else if (kind == 'H' || kind == 'V')
+            {
+                sliderhandle sl = (sliderhandle)reg;
+                gjf(j, ",%u,%u", (unsigned)sl->value, (unsigned)sl->maxvalue);
+            }
+            else if (kind == 'l')
+            {
+                listwindowhandle lw = (listwindowhandle)reg;
+                Node *walk;
+                sdword n = 0, sel = -1;
+                for (walk = lw->listofitems.head; walk != NULL && n < 200; walk = walk->next, n++)
+                {
+                    if ((listitemhandle)listGetStructOfNode(walk) == lw->CurLineSelected) sel = n;
+                }
+                gjf(j, ",%d,[", (int)sel);
+                n = 0;
+                for (walk = lw->listofitems.head; walk != NULL && n < 200; walk = walk->next, n++)
+                {
+                    listitemhandle li = (listitemhandle)listGetStructOfNode(walk);
+                    feUiListItemText(lw, li, item, sizeof(item));
+                    gjf(j, "%s", n ? "," : "");
+                    gjs(j, item);
+                }
+                gjf(j, "]");
+            }
+            gjf(j, "]");
             first = FALSE;
         }
     }
     gjf(j, "]");
+}
+
+/* Find an atom of the replaced screens by the id feUiWrite gave it. */
+static featom *feUiAtomById(int id)
+{
+    sdword s = id / 256, a = id % 256;
+    fescreen *screen;
+    if (s < 1 || s > feStackIndex) return NULL;
+    screen = feStack[s].screen;
+    if (screen == NULL || a < 1 || a >= screen->nAtoms) return NULL;
+    if (screen->atoms[a].region == NULL) return NULL;
+    return &screen->atoms[a];
+}
+
+regionhandle feUiRegionById(int id)
+{
+    featom *atom = feUiAtomById(id);
+    return atom ? (regionhandle)atom->region : NULL;
+}
+
+/* "fe.<verb> id ..." from the native menus; rest is what follows the id. */
+void feUiAction(const char *verb, int id, int b, const char *rest)
+{
+    featom *atom = feUiAtomById(id);
+    regionhandle reg;
+    if (atom == NULL) return;
+    reg = (regionhandle)atom->region;
+
+    if (strcmp(verb, "tap") == 0)
+    {                                       /* a real click in the middle of the control */
+        if (bitTest(atom->flags, FAF_Disabled) || bitTest(reg->status, RSF_RegionDisabled)) return;
+        gokUiClickAt((reg->rect.x0 + reg->rect.x1) / 2, (reg->rect.y0 + reg->rect.y1) / 2);
+    }
+    else if (strcmp(verb, "slide") == 0 && (atom->type == FA_HorizSlider || atom->type == FA_VertSlider))
+    {
+        sliderhandle sl = (sliderhandle)reg;
+        if (b < 0) b = 0;
+        if ((udword)b > sl->maxvalue) b = (sdword)sl->maxvalue;
+        sl->value = (udword)b;
+        if (sl->processFunction) sl->processFunction(reg, reg->userID, RPE_HoldLeft, 0);
+        regRecursiveSetDirty(reg);
+    }
+    else if (strcmp(verb, "list") == 0 && atom->type == FA_ListWindow)
+    {                                       /* b = item index; rest = "1" for a double tap */
+        listwindowhandle lw = (listwindowhandle)reg;
+        Node *walk = lw->listofitems.head;
+        sdword n = 0;
+        listitemhandle li = NULL;
+        for (; walk != NULL; walk = walk->next, n++)
+        {
+            if (n == b) { li = (listitemhandle)listGetStructOfNode(walk); break; }
+        }
+        if (li == NULL || !(li->flags & UICLI_CanSelect)) return;
+        if (lw->CurLineSelected != NULL) bitClear(lw->CurLineSelected->flags, UICLI_Selected);
+        lw->CurLineSelected = li;
+        bitSet(li->flags, UICLI_Selected);
+        uicListWindowViewSelection(lw);
+        lw->message = (rest != NULL && atoi(rest) == 1) ? CM_DoubleClick : CM_NewItemSelected;
+        soundEvent(NULL, UI_Click);
+        feFunctionExecute(atom->name, atom, FALSE);
+        regRecursiveSetDirty(reg);
+    }
+    else if (strcmp(verb, "text") == 0 && atom->type == FA_TextEntry)
+    {                                       /* rest = the field's new contents (UTF-8) */
+        textentryhandle te = (textentryhandle)reg;
+        char buf[128];
+        sdword n = 0;
+        const unsigned char *p = (const unsigned char *)(rest ? rest : "");
+        while (*p && n < (sdword)sizeof(buf) - 1 && n < te->bufferLength - 1)
+        {
+            unsigned c = *p++;
+            if (c >= 0xC0 && (*p & 0xC0) == 0x80) { c = ((c & 0x1F) << 6) | (*p++ & 0x3F); }
+            else if (c >= 0x80) continue;
+            if (c >= 32 && c < 256 && c != 127) buf[n++] = (char)c;
+        }
+        buf[n] = '\0';
+        uicTextEntrySet(te, buf, n);
+        te->message = CM_AcceptText;
+        feFunctionExecute(atom->name, atom, FALSE);
+        regRecursiveSetDirty(reg);
+    }
 }
 #endif /* __ANDROID__ */

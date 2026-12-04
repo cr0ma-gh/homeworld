@@ -20,7 +20,168 @@
 #include "avi.h"
 extern char psDirectory[80];             /* PlugScreen.c: non-empty while a plug screen (Sierra intro, credits) shows */
 #include "Types.h"
+#include "glinc.h"
+#include "prim2d.h"
+#include "Region.h"
 #include "gok_ui.h"
+
+extern bool32 feUiLegacyScreen(fescreen *screen);     /* FEFlow.c */
+extern regionhandle feUiRegionById(int id);
+
+int gokUiFeNative = 0;
+
+/*-----------------------------------------------------------------------------
+    Text capture: the native menus show what the engine's own draw code prints
+-----------------------------------------------------------------------------*/
+static char *gokCapBuf = NULL;
+static int   gokCapSize = 0, gokCapLen = 0;
+
+void gokUiCaptureBegin(char *buf, int size)
+{
+    gokCapBuf = buf;
+    gokCapSize = size;
+    gokCapLen = 0;
+    if (size > 0) buf[0] = '\0';
+}
+
+void gokUiCaptureEnd(void)
+{
+    gokCapBuf = NULL;
+}
+
+void gokUiFontText(int x, const char *str, int n)
+{
+    int k = 0, room;
+    (void)x;
+    if (gokCapBuf == NULL || str == NULL) return;
+    room = gokCapSize - gokCapLen - 1;
+    if (room <= 1) return;
+    if (gokCapLen > 0)
+    {                                       /* separate pieces (columns) with a tab */
+        gokCapBuf[gokCapLen++] = '\t';
+        room--;
+    }
+    while (str[k] && k < n && k < room)
+    {
+        gokCapBuf[gokCapLen + k] = str[k];
+        k++;
+    }
+    gokCapLen += k;
+    gokCapBuf[gokCapLen] = '\0';
+}
+
+#define GOK_REGCAP 48
+#define GOK_REGLEN 160
+static struct { void *reg; char text[GOK_REGLEN]; } gokRegCap[GOK_REGCAP];
+static int   gokRegNext = 0;
+static void *gokRegCur = NULL;
+static char  gokRegTmp[GOK_REGLEN];
+
+void gokUiRegionDrawBegin(void *region)
+{
+    if (!gokUiFeNative || gokCapBuf != NULL) return;
+    gokRegCur = region;
+    gokUiCaptureBegin(gokRegTmp, sizeof(gokRegTmp));
+}
+
+void gokUiRegionDrawEnd(void)
+{
+    int i, slot = -1;
+    if (gokRegCur == NULL) return;
+    gokUiCaptureEnd();
+    for (i = 0; i < GOK_REGCAP; i++)
+    {
+        if (gokRegCap[i].reg == gokRegCur) { slot = i; break; }
+    }
+    if (slot < 0)
+    {
+        slot = gokRegNext;
+        gokRegNext = (gokRegNext + 1) % GOK_REGCAP;
+        gokRegCap[slot].reg = gokRegCur;
+    }
+    memcpy(gokRegCap[slot].text, gokRegTmp, sizeof(gokRegTmp));
+    gokRegCur = NULL;
+}
+
+const char *gokUiRegionText(void *region)
+{
+    int i;
+    for (i = 0; i < GOK_REGCAP; i++)
+    {
+        if (gokRegCap[i].reg == region) return gokRegCap[i].text;
+    }
+    return "";
+}
+
+/*-----------------------------------------------------------------------------
+    Engine-drawn views shown inside the native menus (colour pickers,
+    previews...): the region is drawn again, scaled into the native box.
+-----------------------------------------------------------------------------*/
+#define GOK_MIRRORS 8
+static struct { int id; float x0, y0, x1, y1; } gokMirror[GOK_MIRRORS];
+static int gokMirrorN = 0;
+
+static void gokUiMirrorSet(int id, float x0, float y0, float x1, float y1)
+{
+    int i;
+    for (i = 0; i < gokMirrorN; i++)
+    {
+        if (gokMirror[i].id == id) break;
+    }
+    if (x1 <= x0 || y1 <= y0)
+    {                                       /* remove */
+        if (i < gokMirrorN)
+        {
+            gokMirror[i] = gokMirror[gokMirrorN - 1];
+            gokMirrorN--;
+        }
+        return;
+    }
+    if (i == gokMirrorN)
+    {
+        if (gokMirrorN >= GOK_MIRRORS) return;
+        gokMirrorN++;
+    }
+    gokMirror[i].id = id;
+    gokMirror[i].x0 = x0; gokMirror[i].y0 = y0;
+    gokMirror[i].x1 = x1; gokMirror[i].y1 = y1;
+}
+
+static void gokUiMirrorsDraw(void)
+{
+    GLint vp[4];
+    int i;
+    sdword wasPrim = primModeEnabled;
+    if (gokMirrorN == 0) return;
+    glGetIntegerv(GL_VIEWPORT, vp);
+    for (i = 0; i < gokMirrorN; i++)
+    {
+        regionhandle reg = feUiRegionById(gokMirror[i].id);
+        float W = (float)MAIN_WindowWidth, H = (float)MAIN_WindowHeight;
+        float hx0, hy0, hx1, hy1, rw, rh, k, ox, oy;
+        if (reg == NULL || reg->drawFunction == NULL) continue;
+        rw = (float)(reg->rect.x1 - reg->rect.x0);
+        rh = (float)(reg->rect.y1 - reg->rect.y0);
+        if (rw < 2 || rh < 2) continue;
+        hx0 = gokMirror[i].x0 * vp[2]; hx1 = gokMirror[i].x1 * vp[2];
+        hy0 = gokMirror[i].y0 * vp[3]; hy1 = gokMirror[i].y1 * vp[3];
+        k = (hx1 - hx0) / rw;
+        if ((hy1 - hy0) / rh < k) k = (hy1 - hy0) / rh;
+        if (k > 8.0f) k = 8.0f;
+        ox = hx0 + ((hx1 - hx0) - rw * k) * 0.5f - reg->rect.x0 * k;
+        oy = hy0 + ((hy1 - hy0) - rh * k) * 0.5f - reg->rect.y0 * k;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(vp[0] + (GLint)hx0, vp[1] + vp[3] - (GLint)hy1, (GLsizei)(hx1 - hx0), (GLsizei)(hy1 - hy0));
+        glClearColor(0.016f, 0.047f, 0.063f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glViewport(vp[0] + (GLint)ox, vp[1] + vp[3] - (GLint)(oy + H * k), (GLsizei)(W * k), (GLsizei)(H * k));
+        primModeSet2();
+        reg->drawFunction(reg);
+        glViewport(vp[0], vp[1], vp[2], vp[3]);
+        glDisable(GL_SCISSOR_TEST);
+    }
+    if (!wasPrim) primModeClear2();
+}
 
 /*-----------------------------------------------------------------------------
     JSON helpers
@@ -141,7 +302,11 @@ void gokUiPerFrame(void)
         extern void svUiRenderLate(void);
         svUiRenderLate();                   /* 3D preview deferred by svShipViewRender this frame */
     }
-    fe  = !any && !aviIsPlaying && psDirectory[0] == 0 && feStackIndex > 0 && feStack[feStackIndex].screen != NULL;
+    fe  = !any && !aviIsPlaying && psDirectory[0] == 0 && feStackIndex > 0 && feStack[feStackIndex].screen != NULL
+          && !feUiLegacyScreen(feStack[feStackIndex].screen);
+    gokUiFeNative = fe;
+    if (fe) gokUiMirrorsDraw();
+    else gokMirrorN = 0;
 
     /* refresh often while something is on screen, rarely otherwise */
     if (++gokUiFrame < ((any || fe) ? 3 : 15)) return;
@@ -190,8 +355,8 @@ void gokUiPerFrame(void)
 /*-----------------------------------------------------------------------------
     Actions (UI thread enqueues, game thread runs)
 -----------------------------------------------------------------------------*/
-#define GOK_UI_QUEUE 32
-#define GOK_UI_ACTLEN 64
+#define GOK_UI_QUEUE 48
+#define GOK_UI_ACTLEN 192
 
 static char gokUiQueue[GOK_UI_QUEUE][GOK_UI_ACTLEN];
 static int  gokUiHead = 0, gokUiTail = 0;
@@ -218,7 +383,42 @@ static void gokUiRun(const char *action)
         return;
     }
 
-    if (strncmp(verb, "cm.", 3) == 0)
+    if (strncmp(verb, "fe.", 3) == 0)
+    {
+        int at = 0;
+        if (!gokUiFeNative) return;
+        if (strcmp(verb, "fe.mirror") == 0)
+        {                                   /* id x0 y0 x1 y1, 1/10000 of the screen */
+            int c = 0, d = 0, e = 0, f = 0;
+            if (sscanf(action, "%*s %d %d %d %d %d", &a, &c, &d, &e, &f) == 5)
+                gokUiMirrorSet(a, c / 10000.0f, d / 10000.0f, e / 10000.0f, f / 10000.0f);
+            return;
+        }
+        if (strcmp(verb, "fe.mirrors") == 0) { gokMirrorN = 0; return; }
+        if (strcmp(verb, "fe.mouse") == 0)
+        {                                   /* id action fx fy, 1/10000 of the region */
+            int c = 0, d = 0;
+            regionhandle reg;
+            if (sscanf(action, "%*s %d %d %d %d", &a, &b, &c, &d) != 4) return;
+            reg = feUiRegionById(a);
+            if (reg == NULL) return;
+            gokUiMouse(b, reg->rect.x0 + (int)((long)c * (reg->rect.x1 - reg->rect.x0) / 10000),
+                          reg->rect.y0 + (int)((long)d * (reg->rect.y1 - reg->rect.y0) / 10000));
+            return;
+        }
+        /* fe.<verb> id [b] [rest...] */
+        if (sscanf(action, "%*s %d %n", &a, &at) < 1 || at <= 0) return;
+        b = atoi(action + at);
+        if (strcmp(verb, "fe.text") == 0) feUiAction(verb + 3, a, 0, action + at);
+        else
+        {
+            const char *rest = strchr(action + at, ' ');
+            feUiAction(verb + 3, a, b, rest ? rest + 1 : "");
+        }
+        gokUiFrame = 1000;
+        return;
+    }
+    else if (strncmp(verb, "cm.", 3) == 0)
     {
         if (cmActive) cmUiAction(verb + 3, a, b);
     }

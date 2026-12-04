@@ -261,6 +261,31 @@ static void gokClick(void)
     gokModUpFrames = 4;
 }
 
+/* Native menus: click at a logical point (the control's own spot). */
+void gokUiClickAt(int x, int y)
+{
+    mousePositionSet(x, y);
+    mouseLClick();
+    keyPressDown(LMOUSE_BUTTON);
+    gokLmbUpFrames = 2;
+}
+
+/* Native menus: drive the mouse over an engine-drawn view (0 down, 1 move, 2 up). */
+void gokUiMouse(int action, int x, int y)
+{
+    mousePositionSet(x, y);
+    if (action == 0)
+    {
+        gokLmbUpFrames = 0;
+        mouseLClick();
+        keyPressDown(LMOUSE_BUTTON);
+    }
+    else if (action == 2)
+    {
+        keyPressUp(LMOUSE_BUTTON);
+    }
+}
+
 /* Double-tap: keep only own ships of the tapped ship's type, from all of
    them on screen. */
 static void gokSelectSameTypeOnScreen(void)

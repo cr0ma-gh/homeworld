@@ -63,6 +63,9 @@ fontheader *fontCurrentFont = NULL;
 fonthandle  fontCurrent=0;
 
 FontShadowType fontCurrentShadowType = FS_NONE;
+#ifdef __ANDROID__
+static bool32 fontInShadow = FALSE;      /* the drop-shadow copy is not captured */
+#endif
 color fontCurrentShadowColor;
 
 
@@ -1126,9 +1129,22 @@ sdword fontPrintN(sdword x, sdword y, color c, char *string, sdword maxCharacter
         }
         saveType = fontCurrentShadowType;
         fontCurrentShadowType = FS_NONE;
+#ifdef __ANDROID__
+        fontInShadow = TRUE;
+#endif
         fontPrintN(x + xOffset, y + yOffset, fontCurrentShadowColor, string, SDWORD_Max);
+#ifdef __ANDROID__
+        fontInShadow = FALSE;
+#endif
         fontCurrentShadowType = saveType;
     }
+#ifdef __ANDROID__
+    if (!fontInShadow)
+    {
+        extern void gokUiFontText(int x, const char *s, int n);
+        gokUiFontText(x, string, maxCharacters);
+    }
+#endif
 
     //display the GL font-page version if we "should" and "can"
     if (glfontDisplayString(fontCurrentFont, string, x, y, c))

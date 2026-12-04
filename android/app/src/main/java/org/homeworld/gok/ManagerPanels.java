@@ -103,13 +103,15 @@ final class ManagerPanels {
         this.parent = parent;
         this.unit = unit;
         this.bridge = bridge;
-        fe = new FeOverlay(ctx, unit);
+        fe = new FeNative(ctx, unit, new FeNative.Sender() {
+            @Override public void send(String a) { bridge.action(a); }
+        });
         fe.setVisibility(View.GONE);
         parent.addView(fe, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    private final FeOverlay fe;
+    private final FeNative fe;
 
     private boolean isManager() {
         return "build".equals(screen) || "research".equals(screen) || "launch".equals(screen);
@@ -413,7 +415,7 @@ final class ManagerPanels {
             }
         }
         if ("fe".equals(scr)) {
-            fe.set(o.optInt("w", 1), o.optInt("h", 1), o.optJSONArray("atoms"));
+            fe.update(o);
             return;
         }
         if ("build".equals(scr)) updateBuild(o);

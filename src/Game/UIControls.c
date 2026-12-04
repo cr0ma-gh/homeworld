@@ -3656,6 +3656,14 @@ void uicTextEntrySyncSoftKeyboard(void)
 {
     bool32 active = SDL_IsTextInputActive();
 
+#ifdef __ANDROID__
+    extern int gokUiFeNative;                               //native menus bring their own keyboard
+    if (gokUiFeNative && regKeysFocussed && (uicCurrentTextEntry != NULL))
+    {
+        if (active) SDL_StopTextInput();
+        return;
+    }
+#endif
     if (regKeysFocussed && (uicCurrentTextEntry != NULL))
     {                                                       //a text field is focused: keyboard should be up
         if (!active)

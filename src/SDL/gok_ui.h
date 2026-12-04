@@ -33,6 +33,23 @@ void rmUiAction(const char *verb, int a, int b);
 void lmUiWrite(GokJson *j);
 void lmUiAction(const char *verb, int a, int b);
 void feUiWrite(GokJson *j);
+void feUiAction(const char *verb, int id, int b, const char *rest);
+
+/* native front-end menus are showing (engine menus are hidden) */
+extern int gokUiFeNative;
+
+/* text capture: what fontPrint draws goes into a buffer as well */
+void gokUiCaptureBegin(char *buf, int size);
+void gokUiCaptureEnd(void);
+void gokUiFontText(int x, const char *s, int n);        /* font.c */
+void gokUiRegionDrawBegin(void *region);                 /* FEFlow.c user regions */
+void gokUiRegionDrawEnd(void);
+const char *gokUiRegionText(void *region);
+
+/* a left click at a logical point, released a few frames later (gok_touch.c) */
+void gokUiClickAt(int x, int y);
+/* raw mouse for engine-drawn views shown in the native menus (gok_touch.c) */
+void gokUiMouse(int action, int x, int y);
 
 /* game thread */
 void gokUiPerFrame(void);
