@@ -76,6 +76,12 @@ extern real32 pieMaxMoveVertical;                               /* PiePlate.c */
 #define GOK_UEV_LONG_PRESS    0x474F4B06
 #define GOK_UEV_SELECT_TYPE   0x474F4B07
 #define GOK_UEV_COMMAND       0x474F4B08
+#define GOK_UEV_LMB           0x474F4B09   /* cursor mode: data1 1 = press, 0 = release */
+#define GOK_UEV_RMB_MENU      0x474F4B0A   /* cursor mode: right click (orders menu)    */
+
+/* Cursor-only mode: one finger moves the pointer like a trackpad (no select,
+   no band, no long-press); the HUD's click buttons do the clicking. */
+#define GOK_CURSOR_SPEED      1.25f
 
 /* HUD command-grid / formation-bar orders (nativeCommand ids). Formations
    0..6 match DELTA_FORMATION..CUSTOM_FORMATION. */
@@ -121,6 +127,11 @@ static float        gokPanPrevX = 0.0f, gokPanPrevY = 0.0f;
 
 /* armed tap mode + the modifiers a click/band is holding */
 static volatile int gokTapMode = GOK_TAP_NORMAL;
+static volatile int gokCursorOnly = 0;          /* set by the UI thread */
+static bool32       gokCursorGesture = FALSE;   /* this one-finger gesture drives the cursor */
+static float        gokCursorPrevX = 0.0f, gokCursorPrevY = 0.0f;
+static float        gokCursorFracX = 0.0f, gokCursorFracY = 0.0f;  /* sub-pixel carry */
+static bool32       gokLmbHeld = FALSE;         /* click button held (cursor mode) */
 static bool32       gokHeldCtrl = FALSE, gokHeldShift = FALSE, gokHeldGuard = FALSE;
 
 /* frame-delayed releases, so the engine sees press and release in separate
@@ -282,7 +293,9 @@ static void gokSelectSameTypeOnScreen(void)
 void gokTouchReset(void)
 {
     if (gokTouchCamera) keyPressUp(RMOUSE_BUTTON);
-    if (gokBand || gokMenuPointer || gokLmbUpFrames > 0) keyPressUp(LMOUSE_BUTTON);
+    if (gokBand || gokMenuPointer || gokLmbHeld || gokLmbUpFrames > 0) keyPressUp(LMOUSE_BUTTON);
+    gokLmbHeld = FALSE;
+    gokCursorGesture = FALSE;
     gokReleaseModifiers();
     gokTouchCount = 0;
     gokTouchCamera = FALSE;
@@ -327,6 +340,18 @@ static void gokFingerDown(const SDL_TouchFingerEvent *tf)
         gokLongFired   = FALSE;
         gokMultiFinger = FALSE;
         gokMenuPointer = FALSE;
+        gokCursorGesture = FALSE;
+
+        if (gokCursorOnly && GOK_IN_GAMEPLAY())
+        {                                   /* trackpad: the pointer stays where it is */
+            gokCursorGesture = TRUE;
+            gokLongFired = TRUE;            /* no long-press menu, no tap */
+            gokCursorPrevX = tf->x;
+            gokCursorPrevY = tf->y;
+            gokCursorFracX = gokCursorFracY = 0.0f;
+            mouseCursorShow();
+            return;
+        }
 
         gokPointerTo(tf->x, tf->y);         /* the finger is the pointer */
         if (!GOK_IN_GAMEPLAY())
@@ -376,6 +401,27 @@ static void gokFingerMotion(const SDL_TouchFingerEvent *tf)
     }
     if (mouseDisabled)
     {
+        return;
+    }
+
+    if (gokTouchCount == 1 && !gokMultiFinger && gokCursorGesture)
+    {                                       /* trackpad: relative pointer motion */
+        float dx = (tf->x - gokCursorPrevX) * (float)MAIN_WindowWidth  * GOK_CURSOR_SPEED + gokCursorFracX;
+        float dy = (tf->y - gokCursorPrevY) * (float)MAIN_WindowHeight * GOK_CURSOR_SPEED + gokCursorFracY;
+        sdword ix = (sdword)dx, iy = (sdword)dy;
+        sdword nx = mouseCursorX() + ix, ny = mouseCursorY() + iy;
+        gokCursorFracX = dx - (float)ix;
+        gokCursorFracY = dy - (float)iy;
+        gokCursorPrevX = tf->x;
+        gokCursorPrevY = tf->y;
+        gokMoved = TRUE;
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (nx > MAIN_WindowWidth - 1)  nx = MAIN_WindowWidth - 1;
+        if (ny > MAIN_WindowHeight - 1) ny = MAIN_WindowHeight - 1;
+        mousePositionSet(nx, ny);
+        mouseCursorShow();
+        mouseClipToRect(NULL);
         return;
     }
 
@@ -539,6 +585,7 @@ static void gokFingerUp(const SDL_TouchFingerEvent *tf)
         gokTapCount = 0;
     }
     gokMultiFinger = FALSE;
+    gokCursorGesture = FALSE;
 }
 
 void gokTouchEvent(const SDL_Event *ev)
@@ -769,6 +816,29 @@ bool32 gokHandleUserEvent(const SDL_UserEvent *ue)
                 pieHeightPoint.z = piePlanePoint.z + alt;
             }
             return TRUE;
+        case GOK_UEV_LMB:
+            if (ue->data1 != NULL)
+            {                               /* press at the cursor (hold + drag = band) */
+                if (!GOK_IN_GAMEPLAY() || gokLmbHeld || gokBand) return TRUE;
+                gokLmbUpFrames = 0;
+                gokHoldModifiers(FALSE);
+                mouseLClick();
+                keyPressDown(LMOUSE_BUTTON);
+                gokLmbHeld = TRUE;
+            }
+            else if (gokLmbHeld)
+            {                               /* release a frame or two later, never same-frame */
+                gokLmbHeld = FALSE;
+                gokLmbUpFrames = 2;
+                gokModUpFrames = 4;
+            }
+            return TRUE;
+        case GOK_UEV_RMB_MENU:
+            if (GOK_IN_GAMEPLAY() && piePointSpecMode == PSM_Idle && !mouseDisabled)
+            {
+                mrRightClickMenu();
+            }
+            return TRUE;
         case GOK_UEV_COMMAND:
             if (!GOK_IN_GAMEPLAY() || piePointSpecMode != PSM_Idle) return TRUE;
             mrHoldLeft  = mrNULL;
@@ -871,6 +941,25 @@ Java_org_homeworld_gok_HomeworldActivity_nativeCommand(
     (void)env; (void)obj;
     if ((cmd >= 0 && cmd <= GOK_CMD_FORMATION_LAST) || (cmd >= GOK_CMD_HARVEST && cmd <= GOK_CMD_LAUNCH))
         gokPushUserEvent(GOK_UEV_COMMAND, (intptr_t)cmd);
+}
+
+/* Cursor-only mode on/off */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeSetCursorOnly(
+    JNIEnv *env, jobject obj, jboolean on)
+{
+    (void)env; (void)obj;
+    gokCursorOnly = on ? 1 : 0;
+}
+
+/* Click buttons of cursor mode: btn 1 = left (press/release), 3 = right */
+JNIEXPORT void JNICALL
+Java_org_homeworld_gok_HomeworldActivity_nativeCursorButton(
+    JNIEnv *env, jobject obj, jint btn, jboolean down)
+{
+    (void)env; (void)obj;
+    if (btn == 1) gokPushUserEvent(GOK_UEV_LMB, down ? 1 : 0);
+    else if (btn == 3 && down) gokPushUserEvent(GOK_UEV_RMB_MENU, 0);
 }
 
 /* 0 = normal, 1 = attack (ATK armed), 2 = guard (GRD armed) */

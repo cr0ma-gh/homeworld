@@ -94,6 +94,8 @@ public class HomeworldActivity extends SDLActivity {
     public native void nativeSetMoveAltitude(float frac);
     public native void nativeSetTapMode(int mode);
     public native void nativeCommand(int cmd);
+    public native void nativeSetCursorOnly(boolean on);
+    public native void nativeCursorButton(int btn, boolean down);
     public native boolean nativeIsInMenu();
     public native String nativeGetHudState();
 
@@ -115,6 +117,7 @@ public class HomeworldActivity extends SDLActivity {
     private final View[] tacticButtons = new View[3];
     private final View[] formationButtons = new View[7];
     private View atkCell, grdCell;
+    private View cursorToggle, clickPad;
     private AltitudeSlider altitudeSlider;
 
     /* HUD state */
@@ -123,6 +126,8 @@ public class HomeworldActivity extends SDLActivity {
     private int groupMask = 0, activeGroup = 0, tapMode = TAP_NORMAL;
     private int tactics = -1, formation = -1;
     private boolean hintShown = false;
+    private boolean cursorOnly = false;      /* finger moves the cursor only (saved) */
+    private boolean lmbHeld = false;
 
     /* Keys held down by the HUD, released when it hides or the app pauses so
        nothing stays stuck. Main thread only. */
@@ -191,8 +196,9 @@ public class HomeworldActivity extends SDLActivity {
             ui.postDelayed(poll, 500);
         }
 
-        /* The native tap mode can outlive a re-created Activity: resync it. */
+        /* The native modes can outlive a re-created Activity: resync them. */
         try { nativeSetTapMode(tapMode); } catch (Throwable ignored) { }
+        try { nativeSetCursorOnly(cursorOnly); } catch (Throwable ignored) { }
 
         acquireMulticastLock();
     }
@@ -214,6 +220,7 @@ public class HomeworldActivity extends SDLActivity {
     @Override
     protected void onPause() {
         releaseHeldKeys();
+        releaseClick();
         super.onPause();
     }
 
@@ -396,6 +403,7 @@ public class HomeworldActivity extends SDLActivity {
     }
 
     private void buildHud() {
+        cursorOnly = getSharedPreferences("hud", MODE_PRIVATE).getBoolean("cursorOnly", false);
         hud = new FrameLayout(this);
         /* The container never consumes touches: empty areas fall through to
            the game surface underneath. */
@@ -408,6 +416,7 @@ public class HomeworldActivity extends SDLActivity {
         buildFormations();
         buildCameraAndGroups();
         buildCommandGrid();
+        buildClickPad();
         buildHint();
         buildMoveMode();
     }
@@ -433,6 +442,9 @@ public class HomeworldActivity extends SDLActivity {
         /* Emblem: game menu */
         FrameLayout emblem = cell(R.drawable.ic_v2_emblem, C_CYAN, 38, "Game menu", keyClick(SDLK_ESCAPE));
         emblem.setBackground(panelBg(C_PANEL, C_FRAME, 12));
+        emblem.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { showHint(); return true; }
+        });
         hud.addView(emblem, at(dp(56), dp(56), Gravity.TOP | Gravity.LEFT, dp(12), dp(12)));
         gameViews.add(emblem);
 
@@ -491,9 +503,10 @@ public class HomeworldActivity extends SDLActivity {
         FrameLayout pause = cell(R.drawable.ic_hud_pause, C_CYAN, 22, "Pause", keyClick('p'));
         pauseIcon = (ImageView) pause.getChildAt(0);
         addCell(rail, pause, 44, 44, 2);
-        addCell(rail, cell(R.drawable.ic_v2_help, C_CYAN, 26, "Gesture help", new View.OnClickListener() {
-            @Override public void onClick(View v) { showHint(); }
-        }), 44, 44, 2);
+        cursorToggle = cell(R.drawable.ic_v2_cursor, C_CYAN, 24, "Cursor only", new View.OnClickListener() {
+            @Override public void onClick(View v) { setCursorOnly(!cursorOnly); }
+        });
+        addCell(rail, cursorToggle, 44, 44, 2);
         hud.addView(rail, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.LEFT, dp(12), dp(72)));
         gameViews.add(rail);
@@ -520,6 +533,63 @@ public class HomeworldActivity extends SDLActivity {
             Gravity.TOP | Gravity.LEFT, dp(12), dp(220)));
         gameViews.add(tac);
         styleTactics();
+    }
+
+    private void setCursorOnly(boolean on) {
+        cursorOnly = on;
+        try { nativeSetCursorOnly(on); } catch (Throwable ignored) { }
+        getSharedPreferences("hud", MODE_PRIVATE).edit().putBoolean("cursorOnly", on).apply();
+        if (!on) releaseClick();
+        styleCursorToggle();
+        applyVisibility();
+        ((TextView) hintPill).setText(on ? HINT_CURSOR : HINT_DIRECT);
+        showHint();
+    }
+
+    private void styleCursorToggle() {
+        if (cursorToggle == null) return;
+        styleSelectable(cursorToggle, cursorOnly);
+        cursorToggle.setContentDescription(cursorOnly ? "Cursor only: on" : "Cursor only: off");
+    }
+
+    private void releaseClick() {
+        if (!lmbHeld) return;
+        lmbHeld = false;
+        try { nativeCursorButton(1, false); } catch (Throwable ignored) { }
+    }
+
+    /** Left / right click at the cursor, shown in cursor-only mode. Left is
+     *  press-and-hold: hold it and drag a finger to band-select. */
+    private void buildClickPad() {
+        LinearLayout pad = strip(false);
+        final FrameLayout left = cell(R.drawable.ic_v2_click_left, C_CYAN, 26, "Left click (hold to drag)", null);
+        left.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                int a = ev.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    lmbHeld = true;
+                    styleSelectable(v, true);
+                    try { nativeCursorButton(1, true); } catch (Throwable ignored) { }
+                } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    styleSelectable(v, false);
+                    releaseClick();
+                    if (a == MotionEvent.ACTION_UP) v.performClick();
+                }
+                return true;
+            }
+        });
+        addCell(pad, left, 64, 48, 2);
+        addCell(pad, cell(R.drawable.ic_v2_click_right, C_CYAN, 26, "Right click: orders menu",
+            new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try { nativeCursorButton(3, true); } catch (Throwable ignored) { }
+                }
+            }), 64, 48, 2);
+        clickPad = pad;
+        hud.addView(pad, at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.RIGHT, dp(12), dp(114)));
+        /* not in gameViews: it also depends on cursorOnly */
     }
 
     private void styleTactics() {
@@ -554,20 +624,20 @@ public class HomeworldActivity extends SDLActivity {
 
     private void setChips(String summary) {
         chips.removeAllViews();
-        /* summary: "10 Interceptor · 7 Corvette +2 more" */
+        /* summary: "10 Interceptor \u00B7 7 Corvette +2 more" */
         String more = null;
         int plus = summary.lastIndexOf(" +");
         if (plus >= 0 && summary.endsWith(" more")) {
             more = summary.substring(plus + 1, summary.length() - 5).trim();
             summary = summary.substring(0, plus);
         }
-        for (String part : summary.split("·")) {
+        for (String part : summary.split("\u00B7")) {
             String p = part.trim();
             if (p.length() == 0) continue;
             int sp = p.indexOf(' ');
             String n = sp > 0 ? p.substring(0, sp) : p;
             String name = sp > 0 ? p.substring(sp + 1) : "";
-            TextView chip = label(name.toUpperCase(java.util.Locale.ROOT) + "  ×" + n, 13, C_TEXT, true);
+            TextView chip = label(name.toUpperCase(java.util.Locale.ROOT) + "  \u00D7" + n, 13, C_TEXT, true);
             chip.setLetterSpacing(0.04f);
             chip.setGravity(Gravity.CENTER_VERTICAL);
             chip.setPadding(dp(10), 0, dp(10), 0);
@@ -750,8 +820,7 @@ public class HomeworldActivity extends SDLActivity {
     }
 
     private void buildHint() {
-        TextView t = label("Tap: select  ·  Drag: box select  ·  Hold: orders  ·  2 fingers: orbit / zoom  ·  3 fingers: pan",
-            12, C_TEXT, false);
+        TextView t = label(cursorOnly ? HINT_CURSOR : HINT_DIRECT, 12, C_TEXT, false);
         t.setPadding(dp(12), dp(6), dp(12), dp(6));
         t.setBackground(panelBg(0xE6061016, C_FRAME, 8));
         hintPill = t;
@@ -759,6 +828,11 @@ public class HomeworldActivity extends SDLActivity {
             Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, dp(56)));
         t.setVisibility(View.GONE);
     }
+
+    private static final String HINT_DIRECT =
+        "Tap: select  \u00B7  Drag: box select  \u00B7  Hold: orders  \u00B7  2 fingers: orbit / zoom  \u00B7  3 fingers: pan";
+    private static final String HINT_CURSOR =
+        "Cursor mode: drag moves the cursor  \u00B7  click buttons above the grid  \u00B7  2 fingers: orbit / zoom";
 
     private final Runnable hideHint = new Runnable() {
         @Override public void run() { if (hintPill != null) hintPill.setVisibility(View.GONE); }
@@ -786,7 +860,7 @@ public class HomeworldActivity extends SDLActivity {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tl.leftMargin = dp(10);
         banner.addView(title, tl);
-        TextView sub = label("Drag on the disc to aim  ·  slider sets altitude", 14, C_MUTED, false);
+        TextView sub = label("Drag on the disc to aim  \u00B7  slider sets altitude", 14, C_MUTED, false);
         LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sl.leftMargin = dp(12);
@@ -941,6 +1015,8 @@ public class HomeworldActivity extends SDLActivity {
         int game = moveMode ? View.GONE : View.VISIBLE;
         int move = moveMode ? View.VISIBLE : View.GONE;
         for (View v : gameViews) v.setVisibility(game);
+        clickPad.setVisibility(!moveMode && cursorOnly ? View.VISIBLE : View.GONE);
+        styleCursorToggle();
         if (!moveMode && !Boolean.TRUE.equals(chipRow.getTag())) chipRow.setVisibility(View.INVISIBLE);
         if (moveMode) hintPill.setVisibility(View.GONE);
         moveBanner.setVisibility(move);
