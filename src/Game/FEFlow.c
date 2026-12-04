@@ -3526,7 +3526,7 @@ void feUiWrite(GokJson *j)
             regionhandle reg = (regionhandle)atom->region;
             char kind;
             udword st = 0;
-            sdword fh = 0;
+            sdword fh = 0, tw = 0;
             const char *txt = "";
 
             if (reg == NULL) continue;
@@ -3539,8 +3539,8 @@ void feUiWrite(GokJson *j)
                 case FA_ToggleButton:  kind = 't'; break;
                 case FA_RadioButton:   kind = 'r'; break;
                 case FA_StaticText:    kind = 's'; break;
-                case FA_DecorativeRegion: kind = 'd'; break;
-                case FA_OpaqueDecorativeRegion: kind = 'o'; break;
+                case FA_DecorativeRegion:
+                case FA_OpaqueDecorativeRegion: kind = 'h'; break;  /* artwork: logos, notches */
                 case FA_Divider:       kind = 'v'; break;
                 case FA_UserRegion:
                 case FA_ScrollBar:
@@ -3567,8 +3567,9 @@ void feUiWrite(GokJson *j)
             {
                 fonthandle save = fontMakeCurrent((fonthandle)atom->attribs);
                 fh = fontHeight(" ");
-                fontMakeCurrent(save);
                 txt = feUiAtomText(atom);
+                tw = fontWidth((char *)txt);
+                fontMakeCurrent(save);
                 st |= (udword)((atom->flags & FAM_Justification) >> 16) << 4;   /* 1 left, 2 right, 3 centre */
             }
             gjf(j, "%s[\"%c\",%d,%d,%d,%d,%u,%d,%u,", first ? "" : ",", kind,
@@ -3577,7 +3578,7 @@ void feUiWrite(GokJson *j)
                 (unsigned)((colRed(atom->contentColor) << 16) | (colGreen(atom->contentColor) << 8) |
                            colBlue(atom->contentColor)));
             gjs(j, txt);
-            gjf(j, "]");
+            gjf(j, ",%d]", (int)tw);
             first = FALSE;
         }
     }

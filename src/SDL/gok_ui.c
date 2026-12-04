@@ -17,6 +17,7 @@
 #include "LaunchMgr.h"
 #include "ResearchGUI.h"
 #include "Globals.h"
+#include "avi.h"
 #include "Types.h"
 #include "gok_ui.h"
 
@@ -118,12 +119,18 @@ static void gokUiPublish(const char *text)
     }
 }
 
+/* hide every native panel now (before a blocking movie, for instance) */
+void gokUiForceNone(void)
+{
+    gokUiPublish("{\"screen\":\"none\"}");
+}
+
 void gokUiPerFrame(void)
 {
     GokJson *j = &gokUiJson;
     /* the tutorial points at the original screens' buttons: keep them */
     bool32 any = (cmActive || rmGUIActive || lmActive) && tutorial != TUTORIAL_ONLY;
-    bool32 fe  = !any && feStackIndex > 0 && feStack[feStackIndex].screen != NULL;
+    bool32 fe  = !any && !aviIsPlaying && feStackIndex > 0 && feStack[feStackIndex].screen != NULL;
 
     /* refresh often while something is on screen, rarely otherwise */
     if (++gokUiFrame < ((any || fe) ? 3 : 15)) return;

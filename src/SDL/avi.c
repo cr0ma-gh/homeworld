@@ -601,6 +601,12 @@ dbgMessage("aviPlay:Entering");
     g_bMoreFrames  = TRUE;
     aviIsPlaying   = TRUE;
     aviDonePlaying = FALSE;
+#ifdef __ANDROID__
+    {
+        extern void gokUiForceNone(void);
+        gokUiForceNone();          /* no native menus over a movie */
+    }
+#endif
     aviPlayLoop();
 
     aviStop();
